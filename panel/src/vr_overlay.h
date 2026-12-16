@@ -15,6 +15,11 @@ struct PointerInput {
     double y = 0.0;
 };
 
+// SteamVR's eye-tracking correction keys (section "steamvr"). SteamVR (build 1793747761 and later) renamed both to "...2";
+// the old names (gazeDepReprojectEnable / gazeDepEyeToHeadEnable) are no longer read by SteamVR.
+inline constexpr const char* kGazeReprojectKey = "gazeDepReprojectEnable2";  ///< depth (gaze-aware reprojection), in vrcompositor
+inline constexpr const char* kGazeEyeToHeadKey = "gazeDepEyeToHeadEnable2";  ///< eye position (pupil compensation), in driver_cv.so
+
 /** Result of pollEvents(). */
 struct VrEvents {
     bool quit = false;                  ///< SteamVR asked us to quit (VREvent_Quit; SteamVR itself is shutting down)
@@ -25,7 +30,7 @@ struct VrEvents {
 /**
  * Wraps the connection to OpenVR as an overlay app.
  * Creates and shows a dashboard panel. The only SteamVR settings it ever writes are the two
- * eye-tracking corrections (steamvr.gazeDepReprojectEnable / gazeDepEyeToHeadEnable), and only
+ * eye-tracking corrections (steamvr.gazeDepReprojectEnable2 / gazeDepEyeToHeadEnable2), and only
  * when the user flips them on the SteamVR tab (setSteamVrBool).
  * Images are sent as Vulkan textures via SetOverlayTexture rather than SetOverlayRaw.
  */
@@ -100,19 +105,19 @@ public:
     bool submitPanel(const uint8_t* rgba);
 
     /**
-     * Read SteamVR's two eye-tracking corrections (steamvr.gazeDepReprojectEnable /
-     * steamvr.gazeDepEyeToHeadEnable) with IVRSettings::GetBool (same as `vrcmd --settings-bool`;
-     * the driver's built-in default is returned when the user file has no entry).
+     * Read SteamVR's two eye-tracking corrections (kGazeReprojectKey / kGazeEyeToHeadKey) with
+     * IVRSettings::GetBool (same as `vrcmd --settings-bool`). A key that was never written and has
+     * no default counts as off (SteamVR returns an "unset" error for it).
      * @param reproject depth (gaze-aware reprojection) correction
      * @param eyeToHead eye position (pupil compensation) correction
-     * @return true if both could be read
+     * @return true if both could be read (unset counts as read)
      */
     bool readGazeSettings(bool& reproject, bool& eyeToHead) const;
 
     /**
      * Write a bool in SteamVR's `steamvr` section (IVRSettings::SetBool, same as
      * `vrcmd --set-settings-bool`). Saved to steamvr.vrsettings.
-     * @param key the key (gazeDepReprojectEnable or gazeDepEyeToHeadEnable)
+     * @param key the key (kGazeReprojectKey or kGazeEyeToHeadKey)
      * @param value the new value
      * @param message reason for failure
      * @return true if written

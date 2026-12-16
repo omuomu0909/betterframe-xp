@@ -1,5 +1,5 @@
 [Unit]
-Description=betterframe-xp dashboard panel (sharpen/deband settings for Steam Frame)
+Description=betterframe-xp dashboard panel (Frame's standard sharpen above 100%, eye-tracking corrections)
 # OpenVR overlay: run only while SteamVR is running
 After=steamvr.service
 PartOf=steamvr.service

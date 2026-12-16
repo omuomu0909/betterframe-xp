@@ -1,27 +1,61 @@
 #!/bin/sh
-# betterframectl enable|disable|status|stats|panel-on|panel-off|set KEY VALUE|off|on
-#                gaze [reproj|eye on|off]|uninstall [--skip-gaze]
-# enable/disable only take effect at the next SteamVR start (this script never
-# restarts SteamVR). set/off/on are applied live within ~0.25 s.
+# betterframectl status|sharpen [status|set 100..200|reset]|gaze [reproj|eye on|off]|panel-on|panel-off|set KEY VALUE
+#                uninstall [--skip-gaze]
+# Everything is applied live (the sharpen helper reads params.conf every 0.25 s). This script never restarts SteamVR.
 set -eu
 
 conf="$HOME/.config/betterframe-xp/params.conf"
-dropin="$HOME/.config/systemd/user/steamvr.service.d/91-betterframe-xp.conf"
-envfile="$HOME/.config/betterframe-xp/vulkan.env"
-guard="$HOME/.local/libexec/betterframe-xp-guard"
-guard_note="$HOME/.config/betterframe-xp/guard-disabled"
-log="${XDG_RUNTIME_DIR:-/tmp}/betterframe-xp.log"
-# SteamVR's eye-tracking corrections (not part of this layer; the panel and `gaze` write them).
+# SteamVR's eye-tracking corrections (the panel's SteamVR tab and `gaze` write them).
 # gaze-before.conf keeps the value each key had before we first changed it, so uninstall can restore it.
 vrcmd=/opt/steamvr/bin/linuxarm64/vrcmd
 gaze_record="$HOME/.config/betterframe-xp/gaze-before.conf"
-gaze_keys='gazeDepReprojectEnable gazeDepEyeToHeadEnable'
+# SteamVR (build 1793747761 and later) renamed both keys to "...2"; SteamVR no longer reads the old names.
+gaze_reproj_key=gazeDepReprojectEnable2
+gaze_eye_key=gazeDepEyeToHeadEnable2
+gaze_keys="$gaze_reproj_key $gaze_eye_key"
 
-# gaze_read KEY -> prints 1 or 0 (empty if SteamVR is not running / unreadable)
+# conf_get KEY -> the number after "KEY =" in params.conf (empty if not set). conf_set KEY VALUE -> rewrites that line.
+conf_get() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\\([-0-9.]*\\).*/\\1/p" "$conf" 2>/dev/null | tail -n 1; }
+conf_set() {
+    tmp="$conf.tmp"
+    grep -v "^[[:space:]]*$1[[:space:]]*=" "$conf" > "$tmp" || true
+    printf '%s = %s\n' "$1" "$2" >> "$tmp"
+    mv -f "$tmp" "$conf"
+}
+# Frame's hardware sharpen helper: state codes in $XDG_RUNTIME_DIR/betterframe-xp/hw-sharpen (see hw_sharpen.py)
+hw_status_file="${XDG_RUNTIME_DIR:-/tmp}/betterframe-xp/hw-sharpen"
+hw_dpu_dir_glob='/sys/kernel/debug/dri/*/debug'
+hw_state_text() {
+    case "$1" in
+        0) echo 'idle (100%: nothing written)' ;;
+        1) echo 'OK (read back matches)' ;;
+        2) echo 'WRITE FAILED (see ~/.config/betterframe-xp/hw-sharpen/log.txt)' ;;
+        3) echo 'read back differs (retrying)' ;;
+        4) echo 'backing off (something keeps rewriting the value)' ;;
+        5) echo 'STOPPED at 100 by a new dpu error (change the value to try again)' ;;
+        6) echo 'at 100 because the panel is not running' ;;
+        7) echo 'the debugfs files were not found / not readable' ;;
+        *) echo "unknown ($1)" ;;
+    esac
+}
+hw_status_get() { sed -n "s/^$1 = \\(.*\\)\$/\\1/p" "$hw_status_file" 2>/dev/null | tail -n 1; }
+# hw_actual -> "r=.. g=.." as the display driver has them right now (empty if unreadable)
+hw_actual() {
+    for d in $hw_dpu_dir_glob; do
+        if [ -r "$d/cac_sharpness_r" ] && [ -r "$d/cac_sharpness_g" ]; then
+            echo "r=$(cat "$d/cac_sharpness_r") g=$(cat "$d/cac_sharpness_g")"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# gaze_read KEY -> prints 1 or 0 (empty if SteamVR is not running).
+# A key that was never written and has no default makes vrcmd print nothing: that counts as off (0).
 gaze_read() {
     pgrep -x vrserver >/dev/null 2>&1 || return 0
     v=$(timeout 15 "$vrcmd" --settings-bool "steamvr.$1" 2>/dev/null | tail -n 1 | sed -n 's/^.*=//p')
-    case "$v" in true) echo 1 ;; false) echo 0 ;; esac
+    case "$v" in true) echo 1 ;; *) echo 0 ;; esac
 }
 # gaze_write KEY 1|0 : writes through the running vrserver (vrcmd takes 1/0, not true/false)
 gaze_write() {
@@ -29,49 +63,21 @@ gaze_write() {
 }
 
 case "${1:-status}" in
-    enable)
-        printf 'ENABLE_BETTERFRAME_XP=1\nBETTERFRAME_XP_LOG_LEVEL=info\nBETTERFRAME_XP_LOG_FILE=%s\n' "$log" > "$envfile"
-        rm -f "$envfile.disabled" "$guard_note"
-        # The guard turns the layer off again if SteamVR keeps failing to start (see betterframe-xp-guard).
-        # The "-" prefixes make a missing or failing guard harmless: it must never stop SteamVR from starting.
-        printf '[Service]\nEnvironmentFile=-%s\nExecCondition=-%s start\nExecStopPost=-%s stop\n' "$envfile" "$guard" "$guard" > "$dropin"
-        systemctl --user daemon-reload
-        echo 'enabled (restart SteamVR to apply)'
-        ;;
-    disable)
-        rm -f "$dropin" "$envfile" "$envfile.disabled" "$guard_note"
-        systemctl --user daemon-reload
-        echo 'disabled (restart SteamVR to apply)'
-        ;;
     status)
-        if [ -f "$guard_note" ]; then
-            echo "disabled by guard: $(cat "$guard_note")"
-            echo 'fix the cause, then: betterframectl enable'
-        elif [ -f "$dropin" ]; then echo enabled; else echo disabled; fi
-        pid=$(pgrep -x vrcompositor | head -1 || true)
-        if [ -n "$pid" ] && grep -q libbetterframexp "/proc/$pid/maps" 2>/dev/null; then
-            echo "loaded in vrcompositor (pid $pid)"
-        else
-            echo 'not loaded in a running vrcompositor'
-        fi
+        echo "betterframe-xp $(cat "$HOME/.local/share/betterframe-xp/VERSION" 2>/dev/null || echo '(version unknown)')"
         panel_state=$(systemctl --user is-enabled betterframe-xp-panel.service 2>/dev/null || true)
         case "$panel_state" in
-            enabled) echo 'panel: enabled (shows in the SteamVR dashboard)' ;;
+            enabled) echo "panel: enabled (shows in the SteamVR dashboard), now $(systemctl --user is-active betterframe-xp-panel.service 2>/dev/null || true)" ;;
             '') echo 'panel: not installed' ;;
             *) echo "panel: NOT enabled ($panel_state), so it will not show in the dashboard. Fix: betterframectl panel-on" ;;
         esac
-        [ -f "$log" ] && tail -3 "$log" || true
+        echo "sharpen helper: $(systemctl --user is-active betterframe-xp-sharpen.service 2>/dev/null || true), hwSharpenPercent = $(conf_get hwSharpenPercent) (100 if empty)"
+        [ -f "$hw_status_file" ] && echo "  state: $(hw_state_text "$(hw_status_get state)")" || true
         ;;
     set)
         key=${2:?key}; value=${3:?value}
-        tmp="$conf.tmp"
-        grep -v "^[[:space:]]*$key[[:space:]]*=" "$conf" > "$tmp" || true
-        printf '%s = %s\n' "$key" "$value" >> "$tmp"
-        mv -f "$tmp" "$conf"
+        conf_set "$key" "$value"
         echo "$key = $value"
-        ;;
-    stats)
-        cat "${XDG_RUNTIME_DIR:-/tmp}/betterframe-xp/stats" 2>/dev/null || echo 'no stats (layer not running)'
         ;;
     panel-on)
         systemctl --user enable betterframe-xp-panel.service
@@ -80,6 +86,46 @@ case "${1:-status}" in
     panel-off)
         systemctl --user disable --now betterframe-xp-panel.service
         echo 'panel disabled (it will not show in the dashboard until: betterframectl panel-on)'
+        ;;
+    sharpen)
+        # sharpen [status]    show the wanted value, what the helper wrote, and what the display driver holds now
+        # sharpen set N       Frame's standard (hardware) sharpen at N% (100..200; 100 = Frame's maximum). Applied within a second
+        # sharpen reset       back to 100% (nothing is written; the helper puts 100 back and leaves it to SteamVR)
+        case "${2:-status}" in
+            set|reset)
+                if [ "$2" = reset ]; then n=100; else n=${3:?percent (100..200)}; fi
+                case "$n" in ''|*[!0-9]*) echo 'usage: betterframectl sharpen set 100..200' >&2; exit 2 ;; esac
+                if [ "$n" -lt 100 ] || [ "$n" -gt 200 ]; then echo "refused: $n (only 100..200; never above 200)" >&2; exit 2; fi
+                conf_set hwSharpenPercent "$n"
+                echo "hwSharpenPercent = $n"
+                if ! systemctl --user is-active --quiet betterframe-xp-sharpen.service 2>/dev/null; then
+                    echo 'note: the helper (betterframe-xp-sharpen) is not running; it starts with SteamVR. Nothing is written until then.'
+                    exit 0
+                fi
+                # wait up to 3 s for the helper to write and read back
+                i=0
+                while [ "$i" -lt 12 ]; do
+                    sleep 0.25
+                    st=$(hw_status_get state); ap=$(hw_status_get applied); r=$(hw_status_get r); g=$(hw_status_get g)
+                    if [ "$ap" = "$n" ] && [ "$r" = "$n" ] && [ "$g" = "$n" ] && [ "$st" != 3 ]; then break; fi
+                    i=$((i + 1))
+                done
+                echo "helper: $(hw_state_text "${st:-?}")  wanted $n, applied ${ap:-?}, read back r=${r:-?} g=${g:-?}"
+                echo "display driver now: $(hw_actual)"
+                ;;
+            status)
+                echo "hwSharpenPercent = $(conf_get hwSharpenPercent) (100 if empty)"
+                echo "helper: $(systemctl --user is-active betterframe-xp-sharpen.service 2>/dev/null || true)"
+                if [ -f "$hw_status_file" ]; then
+                    echo "state: $(hw_state_text "$(hw_status_get state)")"
+                    echo "wanted $(hw_status_get wanted), applied $(hw_status_get applied), read back r=$(hw_status_get r) g=$(hw_status_get g), driver rewrote $(hw_status_get reapplied) time(s), new dpu errors $(hw_status_get dpuErrors)"
+                else
+                    echo 'no status (the helper is not running; it starts with SteamVR)'
+                fi
+                echo "display driver now: $(hw_actual)"
+                ;;
+            *) echo 'usage: betterframectl sharpen [status|set 100..200|reset]' >&2; exit 2 ;;
+        esac
         ;;
     gaze)
         # gaze                     show the current values
@@ -93,7 +139,7 @@ case "${1:-status}" in
 ' ' ' < "$gaze_record")" || true
             exit 0
         fi
-        case "$2" in reproj) key=gazeDepReprojectEnable ;; eye) key=gazeDepEyeToHeadEnable ;;
+        case "$2" in reproj) key=$gaze_reproj_key ;; eye) key=$gaze_eye_key ;;
             *) echo 'usage: betterframectl gaze [reproj|eye on|off]' >&2; exit 2 ;; esac
         case "${3:-}" in on) val=1 ;; off) val=0 ;;
             *) echo 'usage: betterframectl gaze [reproj|eye on|off]' >&2; exit 2 ;; esac
@@ -120,14 +166,24 @@ case "${1:-status}" in
             fi
             while IFS='=' read -r k v; do
                 k=$(echo "$k" | tr -d ' '); v=$(echo "$v" | tr -d ' ')
-                case "$k" in gazeDepReprojectEnable|gazeDepEyeToHeadEnable) ;; *) continue ;; esac
+                # (records of the old key names, from before that rename, are ignored: SteamVR doesn't read them)
+                case "$k" in gazeDepReprojectEnable2|gazeDepEyeToHeadEnable2) ;; *) continue ;; esac
                 case "$v" in 0|1) ;; *) continue ;; esac
                 if gaze_write "$k" "$v"; then echo "restored steamvr.$k = $v"
                 else echo "could not restore steamvr.$k (left as is)" >&2; exit 1; fi
             done < "$gaze_record"
         fi
+        # The sharpen helper puts the display driver's value back to 100 when it stops (SIGTERM, then ExecStopPost --restore)
+        systemctl --user disable --now betterframe-xp-sharpen.service 2>/dev/null || true
+        rm -f "$HOME/.config/systemd/user/betterframe-xp-sharpen.service" "$HOME/.local/libexec/betterframe-xp-sharpen.py"
         systemctl --user disable --now betterframe-xp-panel.service 2>/dev/null || true
-        rm -f "$dropin" "$envfile" "$envfile.disabled" "$guard_note"               "$HOME/.config/systemd/user/betterframe-xp-panel.service"               "$HOME/.local/share/vulkan/implicit_layer.d/betterframe-xp.json"               "$HOME/.local/bin/betterframe-xp-panel" "$guard" "$HOME/.local/libexec/betterframe-xp-update"
+        rm -f "$HOME/.config/systemd/user/betterframe-xp-panel.service" "$HOME/.local/bin/betterframe-xp-panel" \
+              "$HOME/.local/libexec/betterframe-xp-update"
+        # Left over from 0.1.x if it was never updated with install.sh: the Vulkan layer, its guard, the camera-refresh helper
+        systemctl --user disable --now betterframe-xp-camera-refresh.service 2>/dev/null || true
+        rm -f "$HOME/.config/systemd/user/betterframe-xp-camera-refresh.service" "$HOME/.local/libexec/betterframe-xp-camera-refresh.py" \
+              "$HOME/.config/systemd/user/steamvr.service.d/91-betterframe-xp.conf" \
+              "$HOME/.local/share/vulkan/implicit_layer.d/betterframe-xp.json" "$HOME/.local/libexec/betterframe-xp-guard"
         rm -rf "$HOME/.local/share/betterframe-xp" "$HOME/.config/betterframe-xp"
         # entry for the dashboard's "+" list
         data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -135,14 +191,17 @@ case "${1:-status}" in
         for size in 48 128 256; do rm -f "$data_home/icons/hicolor/${size}x${size}/apps/betterframe-xp-panel.png"; done
         if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$data_home/applications" 2>/dev/null || true; fi
         systemctl --user daemon-reload
-        echo 'uninstalled (a running SteamVR keeps the layer loaded until it restarts)'
+        echo 'uninstalled'
         rm -f "$HOME/.local/bin/betterframectl"
         exit 0
         ;;
-    off) exec "$0" set enabled 0 ;;
-    on)  exec "$0" set enabled 1 ;;
+    enable|disable|stats|on|off|legacy|camera-refresh)
+        echo "betterframectl $1: removed in 0.2.0 (the Vulkan layer and the passthrough refresh helper are gone)." >&2
+        echo 'What is left: sharpen, gaze, status, panel-on, panel-off, set, uninstall' >&2
+        exit 2
+        ;;
     *)
-        echo 'usage: betterframectl enable|disable|status|stats|panel-on|panel-off|set KEY VALUE|off|on|gaze|uninstall' >&2
+        echo 'usage: betterframectl status|sharpen [status|set 100..200|reset]|gaze [reproj|eye on|off]|panel-on|panel-off|set KEY VALUE|uninstall' >&2
         exit 2
         ;;
 esac

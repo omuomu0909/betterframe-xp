@@ -8,19 +8,23 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <thread>
 
 namespace {
 
 constexpr const char* kDashboardKey = "local.betterframe-xp";
 constexpr const char* kDashboardName = "BetterFrame XP";
-// The panel image (1200x888 px) is shown 2.0 m wide, so about 600 px/m and a height of about 1.5 m.
-// It was 2.8 m wide with a 1238 px tall image (about 2.9 m tall), which was too big in the dashboard.
+// The panel image (1200x720 px) is shown 2.0 m wide, so about 600 px/m and a height of about 1.2 m.
+// (Before 0.2.0 it was 1200x888 px, about 1.5 m tall; earlier still 2.8 m wide and about 2.9 m tall, too big in the dashboard.)
 constexpr float kDashboardWidthM = 2.0f;
 // On shutdown, how long to wait after clearing the overlay before VR_Shutdown (about 36 frames at 90Hz)
 constexpr int kShutdownWaitMs = 400;
@@ -274,11 +278,21 @@ bool VrOverlay::submitPanel(const uint8_t* rgba) {
 
 bool VrOverlay::readGazeSettings(bool& reproject, bool& eyeToHead) const {
     if (!connected_ || vr::VRSettings() == nullptr) return false;
-    vr::EVRSettingsError e1 = vr::VRSettingsError_None;
-    vr::EVRSettingsError e2 = vr::VRSettingsError_None;
-    reproject = vr::VRSettings()->GetBool(vr::k_pch_SteamVR_Section, "gazeDepReprojectEnable", &e1);
-    eyeToHead = vr::VRSettings()->GetBool(vr::k_pch_SteamVR_Section, "gazeDepEyeToHeadEnable", &e2);
-    return e1 == vr::VRSettingsError_None && e2 == vr::VRSettingsError_None;
+    // SteamVR のビルド 1793747761 以降はキー名が "...Enable2" になった（旧名は SteamVR 側で使われない）。
+    // 奥行き側は初期値が無く、一度も書かれていないと GetBool がエラーを返す。それは「未設定 = OFF」。
+    // 通信の失敗（IPCFailed など）は未設定ではないので、読めなかった扱いのままにする。
+    auto readBool = [](const char* key, bool& out) {
+        vr::EVRSettingsError error = vr::VRSettingsError_None;
+        out = vr::VRSettings()->GetBool(vr::k_pch_SteamVR_Section, key, &error);
+        if (error == vr::VRSettingsError_UnsetSettingHasNoDefault || error == vr::VRSettingsError_ReadFailed) {
+            out = false;
+            return true;
+        }
+        return error == vr::VRSettingsError_None;
+    };
+    const bool ok1 = readBool(kGazeReprojectKey, reproject);
+    const bool ok2 = readBool(kGazeEyeToHeadKey, eyeToHead);
+    return ok1 && ok2;
 }
 
 bool VrOverlay::setSteamVrBool(const char* key, bool value, std::string& message) {

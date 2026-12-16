@@ -20,10 +20,8 @@ add_executable(betterframe-xp-panel
   src/panel_main.cpp
   src/params.cpp
   src/draw.cpp
-  src/gpu_usage.cpp
   src/vk_texture.cpp
   src/vr_overlay.cpp
-  src/layer_state.cpp
   src/update_check.cpp
 )
 target_include_directories(betterframe-xp-panel PRIVATE third_party/openvr)

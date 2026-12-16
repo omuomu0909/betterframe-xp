@@ -12,8 +12,8 @@ Frame も SteamVR も要らない。パネルのソースを読んで、描画�
 
 目安であって、本物の描画ではない:
   - 文字の幅は「全角 = 文字サイズ、半角 = 0.56 倍」で見積もる。実機の Noto Sans CJK と数 % ずれる
-  - スライダー 1 本の中の配置（drawSliderAt）、タブの形、負荷カードの中身はこのスクリプトに写してある。
-    パネル側を変えたら、ここも合わせる
+  - スライダー 1 本の中の配置（drawSliderAt）、タブの形、ボタン、ヘルパーの状態の 1 行（drawHwStatus の見本）、
+    更新タブの状態（drawUpdateStatus の見本）はこのスクリプトに写してある。パネル側を変えたら、ここも合わせる
   - はみ出し・重なりの警告は見積もりなので、出たら実機の --render-png で確かめる
 """
 import argparse
@@ -183,22 +183,13 @@ def read_specs(text):
     specs = []
     lit = r"((?:\"(?:\\.|[^\"\\])*\"\s*)+)"
     for m in re.finditer(r"\{\s*\"(\w+)\",\s*\"([^\"]*)\",\s*\"([^\"]*)\",\s*([\d.\-]+),\s*([\d.\-]+),\s*([\d.\-]+),\s*(\d+),\s*"
-                         + lit + r",\s*" + lit + r"(?:,\s*(true|false))?\s*\}", body):
+                         + lit + r",\s*" + lit + r"(?:,\s*([\d.\-]+))?(?:,\s*\"([^\"]*)\")?\s*\}", body):
         join = lambda g: "".join(unescape(p) for p in STR.findall(g))
         specs.append(dict(key=m.group(1), label=m.group(2), labelEn=m.group(3), min=float(m.group(4)),
                           max=float(m.group(5)), step=float(m.group(6)), decimals=int(m.group(7)),
-                          desc=join(m.group(8)), descEn=join(m.group(9)), beta=m.group(10) == "true"))
+                          desc=join(m.group(8)), descEn=join(m.group(9)),
+                          default=float(m.group(10)) if m.group(10) else None, unit=m.group(11) or ""))
     return specs
-
-
-def read_presets(text):
-    text = strip_comments(text)
-    body = text[text.index("presets()"):]
-    body = body[:body.index("return list;")]
-    presets = []
-    for m in re.finditer(r'\{\s*"([^"]+)",\s*"([^"]+)",\s*\{((?:\{[^{}]*\},?\s*)+)\}\s*(?:,\s*(true|false))?\s*\}', body):
-        presets.append(dict(name=m.group(1), nameEn=m.group(2), beta=m.group(4) == "true"))
-    return presets
 
 
 def read_conf(path):
@@ -217,12 +208,12 @@ def read_conf(path):
 # ---- 描画要素の組み立て ----
 
 class Scene:
-    def __init__(self, consts, colors, specs, presets, values, gaze, tips, english=False, restart=False, update_sample="available"):
-        self.consts, self.colors, self.specs, self.presets = consts, colors, specs, presets
+    def __init__(self, consts, colors, specs, values, gaze, tips, english=False, update_sample="available", hw_sample="auto"):
+        self.consts, self.colors, self.specs = consts, colors, specs
         self.values, self.gaze, self.tips = values, gaze, tips
         self.english = english
-        self.restart = restart              # 「SteamVR の再起動が必要」の帯を出す
         self.update_sample = update_sample  # 更新タブの見本の状態
+        self.hw_sample = hw_sample          # シャープタブの、ヘルパーの状態の見本
         self.items = []   # SVG 断片
         self.texts = []   # (x0, x1, y0, y1, text) 重なり検査用
 
@@ -250,24 +241,37 @@ class Scene:
     def slider(self, spec, y, indent):
         c = self.consts
         x0, w = c["kSliderX"], c["kSliderW"]
-        v = self.values.get(spec["key"], spec["min"])
+        v = self.values.get(spec["key"], spec["default"] if spec["default"] is not None else spec["min"])
         t = min(max((v - spec["min"]) / (spec["max"] - spec["min"]), 0), 1)
         self.text(indent, y + 8, spec["labelEn" if self.english else "label"], 22, "kText")
         self.text(indent, y + 36, spec["descEn" if self.english else "desc"], 17, "kSub")
         self.rect(x0, y - 4, w, 8, 4, self.color("kTrack"))
         self.rect(x0, y - 4, w * t, 8, 4, self.color("kAccent"))
         self.items.append(f'<circle cx="{x0 + w * t:.1f}" cy="{y}" r="12" fill="{self.color("kText")}"/>')
-        self.text(x0 + w + 90, y + 8, f"{v:.{spec['decimals']}f}", 22, "kText", bold=True, right=True)
+        self.text(x0 + w + 90, y + 8, f"{v:.{spec['decimals']}f}{spec['unit']}", 22, "kText", bold=True, right=True)
 
-    def presets_row(self, beta, x, y):
-        for p in self.presets:
-            if p["beta"] != beta:
-                continue
-            name = p["nameEn" if self.english else "name"]
-            w = est_width(name, 22) + 40
-            self.rect(x, y, w, 44, 10, self.color("kCard"))
-            self.text(x + 20, y + 30, name, 22, "kText")
-            x += w + 14
+    def button(self, x, y, label, primary, enabled):
+        """button() の写し（押せないときは暗い文字）。"""
+        w = est_width(label, 22) + 48
+        on = primary and enabled
+        self.rect(x, y, w, 44, 10, self.color("kAccent" if on else "kCard"))
+        self.text(x + 24, y + 30, label, 22, "kBg" if on else ("kText" if enabled else "kTrack"))
+        return w
+
+    def hw_status(self, x, y):
+        """drawHwStatus の見本（実機ではヘルパーの状態ファイルで決まる）。auto = 100 なら「何も書いていない」、上なら「反映済み」。"""
+        tr = (lambda ja, en: en if self.english else ja)
+        want = int(min(max(round(self.values.get("hwSharpenPercent", 100)), 100), 200))
+        st = self.hw_sample if self.hw_sample != "auto" else ("ok" if want > 100 else "idle")
+        if st == "none":
+            self.text(x, y, tr("ヘルパーが動いていません（SteamVR の起動で動く）。いまは何も書いていない",
+                               "Helper not running (it starts with SteamVR). Nothing is written now"), 19, "kWarn")
+        elif st == "ok":
+            self.text(x, y, tr(f"反映済み: ドライバーの値を読み戻して {want}% を確認（r={want} g={want}）",
+                               f"Applied: read back {want}% from the driver (r={want} g={want})"), 19, "kAccent")
+        else:
+            self.text(x, y, tr("100%（Frame の最大）。何も書いていない。SteamVR 側のスライダーがそのまま効く",
+                               "100% (Frame's maximum). Nothing is written; SteamVR's own slider applies"), 19, "kSub")
 
     def update_status(self):
         """drawUpdateStatus の写し（更新タブの版・ボタン・進み）。状態は実機では確認の結果で決まるので、見本の状態で描く。"""
@@ -291,11 +295,7 @@ class Scene:
         running = st == "running"
 
         def button(x, label, primary, enabled):
-            w = est_width(label, 22) + 48
-            on = primary and enabled
-            self.rect(x, 306, w, 44, 10, self.color("kAccent" if on else "kCard"))
-            self.text(x + 24, 336, label, 22, "kBg" if on else ("kText" if enabled else "kTrack"))
-            return w
+            return self.button(x, 306, label, primary, enabled)
 
         x = 40 + button(40, tr("今すぐ確認", "Check now"), False, not running) + 14
         if available:
@@ -303,11 +303,12 @@ class Scene:
             self.text(40, 384, tr("リリースのページ: ", "Release page: ") + "https://github.com/omuomu0909/betterframe-xp/releases/tag/v" + latest, 17, "kSub")
         if running:
             self.text(40, 436, tr("ビルドして入れ替え中（数分かかる）", "Building and installing (takes a few minutes)") + "…", 22, "kAccent", bold=True)
-            self.text(40, 466, tr("この画面を閉じても続く", "It keeps going if you close this screen"), 19, "kSub")
+            self.text(40, 466, tr("この画面を閉じても続く。終わるとパネルが一度消えて、新しい版で出直す",
+                                  "It keeps going if you close this screen. When done, the panel disappears once and comes back as the new version"), 19, "kSub")
         elif st == "done":
             self.text(40, 436, tr("更新した: ", "Updated: ") + latest, 22, "kAccent", bold=True)
-            self.text(40, 466, tr("SteamVR を再起動すると、新しい版になる（自動では再起動しない）",
-                                  "Restart SteamVR to run the new version (it is not restarted for you)"), 19, "kWarn")
+            self.text(40, 466, tr("パネルが起動し直すと、新しい版になる（SteamVR を再起動してもよい）",
+                                  "The new version runs once the panel starts again (restarting SteamVR also works)"), 19, "kWarn")
         elif st == "failed":
             self.text(40, 436, tr("検証に失敗した（ファイルが壊れている）。何も入れていない", "Checksum mismatch (corrupt download). Nothing was installed"), 22, "kWarn", bold=True)
             self.text(40, 466, tr("詳しいログ: ~/.cache/betterframe-xp/update.log", "Details: ~/.cache/betterframe-xp/update.log"), 19, "kSub")
@@ -326,7 +327,7 @@ class Scene:
             x += widths[i]
 
 
-CALL = re.compile(r"\b(pen\.text|pen\.roundedRect|heading|toggleWithNote|toggle|drawSliderByKey|drawSliders|drawPresets|subBar|gazeItem|drawCaution|drawRestartBanner|drawUpdateStatus)\s*\(")
+CALL = re.compile(r"\b(pen\.text|pen\.roundedRect|heading|toggle|drawSliderByKey|button|gazeItem|drawHwStatus|drawUpdateStatus)\s*\(")
 
 
 def emit_function(scene, src, name, env_base):
@@ -370,33 +371,25 @@ def emit_function(scene, src, name, env_base):
                 scene.rect(40, y + 10, scene.consts["kWidth"] - 80, 1, 0, scene.color("kTrack"))
             elif fn == "toggle":
                 scene.toggle(num(args[1]), num(args[2]), as_string(args[3]), eval_on(args[4], scene.values, scene.gaze))
-            elif fn == "toggleWithNote":
-                x, y = scene.consts["kSliderX"], num(args[1])
-                scene.toggle(x, y, as_string(args[2]), eval_on(args[4], scene.values, scene.gaze))
-                scene.text(x, y + 56, as_string(args[3]), 17, "kSub")
             elif fn == "drawSliderByKey":
                 spec = next(s for s in scene.specs if s["key"] == as_string(args[2]))
                 scene.slider(spec, num(args[3]), num(args[4]))
-            elif fn == "drawSliders":
-                row = 0
-                for spec in scene.specs:
-                    if spec["beta"] == (args[2] == "true"):
-                        scene.slider(spec, env["kRowsTop"] + row * env["kRowH"], 40)
-                        row += 1
-            elif fn == "drawPresets":
-                scene.presets_row(args[1] == "true", num(args[2]), num(args[3]))
-            elif fn == "subBar":
-                scene.rect(52, num(args[1]), 3, num(args[2]) - num(args[1]), 0, scene.color("kTrack"))
+            elif fn == "button":
+                enabled = args[5]
+                if enabled in ("true", "false"):
+                    enabled = enabled == "true"
+                elif re.fullmatch(r"want\s*>\s*100", enabled):  # 「100% に戻す」は 100 より上のときだけ押せる
+                    enabled = scene.values.get("hwSharpenPercent", 100) > 100
+                else:
+                    raise ValueError(f"押せるかを評価できない: {enabled}")
+                scene.button(num(args[1]), num(args[2]), as_string(args[3]), args[4] == "true", enabled)
+            elif fn == "drawHwStatus":
+                scene.hw_status(num(args[2]), num(args[3]))
             elif fn == "gazeItem":
                 y = num(args[1])
                 scene.toggle(40, y, as_string(args[2]), eval_on(args[3], scene.values, scene.gaze))
                 for i, tip in enumerate(scene.tips[args[5]]):
-                    scene.text(40, y + 62 + i * 26, tip, 18, "kText" if i == 0 else "kSub")
-            elif fn == "drawCaution":
-                emit_function(scene, src, "drawCaution", env_base)
-            elif fn == "drawRestartBanner":
-                if scene.restart:  # 実機では再起動が要るときだけ出る
-                    emit_function(scene, src, "drawRestartBanner", env_base)
+                    scene.text(40, y + 56 + i * 21, tip, 18, "kText" if i == 0 else "kSub")
             elif fn == "drawUpdateStatus":
                 scene.update_status()
         except (ValueError, KeyError, StopIteration) as e:
@@ -428,12 +421,12 @@ def read_tips(src):
     return tips
 
 
-def build_tab(src, consts, colors, specs, presets, values, gaze, tips, tab_index, tab_names, tab_funcs, english=False,
-              restart=False, update_sample="available"):
-    s = Scene(consts, colors, specs, presets, values, gaze, tips, english, restart, update_sample)
+def build_tab(src, consts, colors, specs, values, gaze, tips, tab_index, tab_names, tab_funcs, english=False,
+              update_sample="available", hw_sample="auto"):
+    s = Scene(consts, colors, specs, values, gaze, tips, english, update_sample, hw_sample)
     W, H = int(consts["kWidth"]), int(consts["kHeight"])
     s.rect(0, 0, W, H, 0, s.color("kBg"))
-    emit_function(s, src, "drawUi", consts)         # ヘッダー（タイトル・有効・左右比較）
+    emit_function(s, src, "drawUi", consts)         # ヘッダー（タイトルと説明）
     s.language_buttons()
     x = 40.0                                        # タブ（drawTabs の形を写してある）
     for i, name in enumerate(tab_names):
@@ -448,10 +441,6 @@ def build_tab(src, consts, colors, specs, presets, values, gaze, tips, tab_index
         s.items.append("</g>")
         x += w + 8
     emit_function(s, src, tab_funcs[tab_index], consts)
-    y = H - 132                                     # 負荷カード（drawLoad の形だけ。値は実機で入る）
-    s.rect(24, y, W - 48, 116, 14, s.color("kCard"))
-    s.text(44, y + 34, "Load" if english else "負荷", 22, "kSub", bold=True)
-    s.text(120, y + 34, "(on the device, measured values appear here)" if english else "（ここに、実機では計測値が入る）", 22, "kSub")
     return s, W, H
 
 
@@ -522,8 +511,8 @@ def png_size(path):
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
 
 
-def take_shots(page_path, shots, outdir, browser):
-    """HTML をヘッドレスのブラウザで開いて、パネルの大きさ（1200x888）の PNG にする。shots = [(ファイル名, タブ, 言語)]。"""
+def take_shots(page_path, shots, outdir, browser, size):
+    """HTML をヘッドレスのブラウザで開いて、パネルの大きさ（size = (幅, 高さ)）の PNG にする。shots = [(ファイル名, タブ, 言語)]。"""
     outdir = outdir.resolve()  # Edge は自分の作業フォルダ基準で解釈するので、絶対パスで渡す
     outdir.mkdir(parents=True, exist_ok=True)
     ok = True
@@ -531,23 +520,23 @@ def take_shots(page_path, shots, outdir, browser):
         target = outdir / name
         url = page_path.resolve().as_uri() + f"#{tab}-{lang}-shot"
         cmd = [browser, "--headless", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
-               "--window-size=1200,888", "--virtual-time-budget=2000", f"--screenshot={target}", url]
+               f"--window-size={size[0]},{size[1]}", "--virtual-time-budget=2000", f"--screenshot={target}", url]
         try:
             subprocess.run(cmd, capture_output=True, timeout=60)
         except (OSError, subprocess.SubprocessError) as e:
             print(f"警告: {name} を撮れなかった: {e}")
             ok = False
             continue
-        size = png_size(target) if target.exists() else None
-        if size != (1200, 888):
-            print(f"警告: {name} の大きさが {size}（1200x888 のはず）")
+        got = png_size(target) if target.exists() else None
+        if got != tuple(size):
+            print(f"警告: {name} の大きさが {got}（{size[0]}x{size[1]} のはず）")
             ok = False
         else:
             print(f"画像: {target}")
     return ok
 
 
-def build_html(a, raw, specs, presets, values, funcs, start, restart, sample, gaze):
+def build_html(a, raw, specs, values, funcs, start, sample, gaze):
     """全タブ・両言語の SVG を 1 つの HTML にする。(HTML, 警告, タブ名) を返す。"""
     svgs, warns, names = [], [], {}
     for lang in ("ja", "en"):
@@ -559,19 +548,19 @@ def build_html(a, raw, specs, presets, values, funcs, start, restart, sample, ga
         if len(funcs) != len(names[lang]):
             sys.exit(f"タブ名 {len(names[lang])} 個と enum {len(funcs)} 個が合わない")
         for i in range(len(funcs)):
-            scene, W, H = build_tab(src, consts, colors, specs, presets, values, gaze, tips, i, names[lang], funcs, english,
-                                    restart, sample)
+            scene, W, H = build_tab(src, consts, colors, specs, values, gaze, tips, i, names[lang], funcs, english,
+                                    sample, a.hw_sample)
             warns += check(scene, W, f"{lang} {names[lang][i]}")
             svgs.append(f'<svg data-lang="{lang}" data-tab="{i}" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
                         f'font-family="\'Noto Sans CJK JP\',\'Yu Gothic UI\',Meiryo,sans-serif" '
                         f'style="display:none;max-width:100%;height:auto">' + "\n".join(scene.items) + "</svg>")
     warn_html = "".join(f"<li>{html.escape(w)}</li>" for w in warns) or "<li>なし</li>"
-    state = f"再起動の帯: {'あり' if restart else 'なし'}、更新タブの見本: {sample}"
+    state = f"更新タブの見本: {sample}、シャープのヘルパーの見本: {a.hw_sample}"
     page = f"""<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>{PREVIEW_TITLE}</title>
 <style>body{{margin:0;background:#000;color:#ccc;font:14px sans-serif}}
 .note{{padding:8px 16px}}.note ul{{margin:4px 0 0 18px;padding:0}}
-body.shot .note{{display:none}}body.shot svg{{max-width:none!important;width:1200px;height:888px}}</style></head><body>
+body.shot .note{{display:none}}body.shot svg{{max-width:none!important;width:{W}px;height:{H}px}}</style></head><body>
 <div class="note">パネルの文言と配置の<b>目安</b>（実機の描画ではない）。タブと右上の「日本語 / English」はクリックで切り替わる。値は {html.escape(Path(a.params).name)}（{state}）。
 文字幅は見積もりなので、はみ出し・重なりの警告が出たら実機の <code>--render-png</code> で確かめる。
 <br>警告:<ul>{warn_html}</ul></div>
@@ -601,18 +590,19 @@ def main():
                     help="最初に開く言語（既定は params.conf の uiLanguage）。ブラウザ上のボタンでも切り替わる")
     ap.add_argument("--gaze-reproject", action="store_true", help="奥行きの補正スイッチを ON で描く")
     ap.add_argument("--gaze-eye-to-head-off", action="store_true", help="目の位置の補正スイッチを OFF で描く")
-    ap.add_argument("--restart", action="store_true", help="「SteamVR の再起動が必要」の帯を出して描く")
+    ap.add_argument("--hw-sample", choices=("auto", "idle", "ok", "none"), default="auto",
+                    help="シャープタブの、ヘルパーの状態の見本（auto = 100% なら何も書いていない、上なら反映済み。none = ヘルパーなし）")
     ap.add_argument("--update-sample", choices=("uptodate", "available", "running", "done", "failed", "error"), default="available",
                     help="更新タブの見本の状態（実機は GitHub の確認結果で決まる）")
     ap.add_argument("--open", action="store_true", help="作ったあと Orca 内ブラウザで開く（開いていれば再読み込み）")
-    ap.add_argument("--tab", type=int, default=0, help="--open で最初に開くタブ（0 から。画質=0 実験的=1 SteamVR 設定=2 更新=3）")
+    ap.add_argument("--tab", type=int, default=0, help="--open で最初に開くタブ（0 から。シャープ=0 SteamVR 設定=1 更新=2）")
     ap.add_argument("--shots", metavar="DIR", default=None,
-                    help="GitHub に載せる画像を DIR に PNG（1200x888）で書く。ヘッドレスの Edge/Chrome を使う")
+                    help="GitHub に載せる画像を DIR に PNG（パネルの大きさ）で書く。ヘッドレスの Edge/Chrome を使う")
     a = ap.parse_args()
 
     raw = (SRC / "panel_main.cpp").read_text(encoding="utf-8")
     pcpp = (SRC / "params.cpp").read_text(encoding="utf-8")
-    specs, presets = read_specs(pcpp), read_presets(pcpp)
+    specs = read_specs(pcpp)
     if not specs:
         sys.exit("params.cpp からスライダーを読めなかった")
     values = read_conf(a.params)
@@ -621,28 +611,23 @@ def main():
     enum = re.search(r"enum class Tab\s*\{([^}]*)\}", raw).group(1)
     funcs = ["draw" + e.strip() for e in enum.split(",") if e.strip()]
 
-    page, warns, names = build_html(a, raw, specs, presets, values, funcs, start, a.restart, a.update_sample, gaze)
+    page, warns, names = build_html(a, raw, specs, values, funcs, start, a.update_sample, gaze)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
-    print(f"written {out}  (tabs: {', '.join(names['ja'])} / {', '.join(names['en'])}; specs {len(specs)}, presets {len(presets)})")
+    print(f"written {out}  (tabs: {', '.join(names['ja'])} / {', '.join(names['en'])}; specs {len(specs)})")
     for w in warns:
         print("警告:", w)
     if a.shots:
         browser = find_browser()
         if not browser:
             sys.exit("画像を撮るブラウザ（Edge / Chrome）が見つからない")
-        slugs = [f[4:].lower() for f in funcs]  # drawQuality -> quality
+        slugs = [f[4:].lower() for f in funcs]  # drawSharpen -> sharpen
         outdir = Path(a.shots)
-        # 通常の画像（再起動の帯なし・更新タブは --update-sample の見本）
-        normal = out.with_name(out.stem + "-shots.html")
-        normal.write_text(build_html(a, raw, specs, presets, values, funcs, start, False, a.update_sample, gaze)[0], encoding="utf-8")
+        consts = read_consts(raw)
+        size = (int(consts["kWidth"]), int(consts["kHeight"]))
         shots = [(f"panel-{slug}-{lang}.png", i, lang) for lang in ("ja", "en") for i, slug in enumerate(slugs)]
-        ok = take_shots(normal, shots, outdir, browser)
-        # 再起動の帯つき（画質タブ）
-        banner = out.with_name(out.stem + "-shots-restart.html")
-        banner.write_text(build_html(a, raw, specs, presets, values, funcs, start, True, a.update_sample, gaze)[0], encoding="utf-8")
-        ok = take_shots(banner, [(f"panel-restart-{lang}.png", 0, lang) for lang in ("ja", "en")], outdir, browser) and ok
+        ok = take_shots(out, shots, outdir, browser, size)
         print("画像を書いた" if ok else "警告: 撮れなかった画像がある")
     if a.open:
         open_in_orca(out, f"{a.tab}-{start}")

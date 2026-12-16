@@ -1,0 +1,22 @@
+[Unit]
+Description=betterframe-xp sharpen (hold Frame's hardware sharpen above 100% while the panel runs)
+# Needs SteamVR (the display driver writes the same files when SteamVR starts): run only while SteamVR is running
+After=steamvr.service
+PartOf=steamvr.service
+
+[Service]
+# Does nothing until hwSharpenPercent is above 100 in params.conf (panel: "Sharpen" tab, or `betterframectl sharpen set 150`).
+# It writes only /sys/kernel/debug/dri/*/debug/cac_sharpness_r and _g, never above 200.
+ExecStart=/usr/bin/python3 -u %h/.local/libexec/betterframe-xp-sharpen.py
+# If the helper is killed without cleaning up, put the value back to 100 (the "-" keeps a failing restore from marking the stop as failed)
+ExecStopPost=-/usr/bin/python3 %h/.local/libexec/betterframe-xp-sharpen.py --restore
+# Come back after a SteamVR-only restart (steamvr.service stays up); PartOf stops it with steamvr.service
+Restart=always
+RestartSec=5
+Nice=10
+# On SIGTERM it puts the value back to 100 before it exits
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=steamvr.service

@@ -1,23 +1,19 @@
 #!/bin/sh
 # betterframe-xp: one-command setup for Steam Frame (SteamOS, aarch64). User space only, no sudo.
 #
-#   sh contrib/setup.sh              check -> build -> install -> enable the layer and the panel
+#   sh contrib/setup.sh              check -> build -> install (the dashboard panel and the sharpen helper)
 #   sh contrib/setup.sh --check      only check this machine (changes nothing, builds nothing)
-#   sh contrib/setup.sh --no-panel   layer only (no dashboard panel)
-#   sh contrib/setup.sh --no-enable  install only; enable later with: betterframectl enable
 #
-# Safe to run again (it updates). It NEVER restarts SteamVR: the layer is picked up at the next
-# SteamVR start, which you do yourself when you are not playing.
+# Safe to run again (it updates). It NEVER restarts SteamVR. If SteamVR is running, the panel and the
+# sharpen helper start right away; otherwise they start with SteamVR.
 set -u
 
 src_dir=$(cd "$(dirname "$0")/.." && pwd)
-check_only=0; want_panel=1; want_enable=1
+check_only=0
 for a in "$@"; do
     case "$a" in
         --check) check_only=1 ;;
-        --no-panel) want_panel=0 ;;
-        --no-enable) want_enable=0 ;;
-        -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -40,7 +36,7 @@ fi
 
 arch=$(uname -m)
 if [ "$arch" = aarch64 ]; then ok "CPU: $arch"
-else bad "CPU is $arch. This is made for Steam Frame (aarch64); the layer is only useful there"; fi
+else bad "CPU is $arch. This is made for Steam Frame (aarch64)"; fi
 
 if [ -r /etc/os-release ] && grep -q '^ID=steamos' /etc/os-release; then
     ok "OS: SteamOS $(sed -n 's/^VERSION_ID=//p' /etc/os-release)"
@@ -48,46 +44,44 @@ else
     warn 'this does not look like SteamOS. Nothing is known to work elsewhere'
 fi
 
-# --- build tools -------------------------------------------------------------
+# --- build tools and what the panel / helper need ------------------------------
 missing=''
-for c in meson ninja cmake gcc g++ glslangValidator pkg-config install; do
+for c in cmake gcc g++ pkg-config install python3; do
     command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
 done
 if [ -n "$missing" ]; then
-    bad "missing build tools:$missing"
+    bad "missing tools:$missing"
 else
-    ok 'build tools: meson ninja cmake gcc g++ glslangValidator pkg-config'
+    ok 'tools: cmake gcc g++ pkg-config python3'
 fi
 
-if [ -f /usr/include/vulkan/vulkan.h ]; then ok 'Vulkan headers'
-else bad 'Vulkan headers not found (/usr/include/vulkan/vulkan.h)'; fi
-
-# --- panel (optional) --------------------------------------------------------
 openvr_lib=/opt/steamvr/bin/linuxarm64
-if [ "$want_panel" = 1 ]; then
-    panel_ok=1
-    for m in cairo freetype2 vulkan; do
-        if ! pkg-config --exists "$m" 2>/dev/null; then
-            bad "panel: development files for '$m' not found"; panel_ok=0
-        fi
-    done
-    if [ ! -f "$openvr_lib/libopenvr_api.so" ]; then
-        bad "panel: $openvr_lib/libopenvr_api.so not found (is SteamVR installed?)"; panel_ok=0
+for m in cairo freetype2 vulkan; do
+    if ! pkg-config --exists "$m" 2>/dev/null; then
+        bad "panel: development files for '$m' not found"
     fi
-    if [ ! -d /usr/share/fonts/noto-cjk ]; then
-        bad 'panel: /usr/share/fonts/noto-cjk not found. The panel text is Japanese and will not show'; panel_ok=0
-    fi
-    if [ "$panel_ok" = 1 ]; then ok 'panel: libraries, OpenVR, fonts'
-    else say '         -> the panel is part of the install, so setup stops here. For the layer only: --no-panel'; fi
+done
+if [ ! -f "$openvr_lib/libopenvr_api.so" ]; then
+    bad "panel: $openvr_lib/libopenvr_api.so not found (is SteamVR installed?)"
 fi
+if [ ! -d /usr/share/fonts/noto-cjk ]; then
+    bad 'panel: /usr/share/fonts/noto-cjk not found. The panel text is Japanese/English in this font and will not show'
+fi
+# The sharpen helper writes Frame's display driver files in debugfs (user steamos can, through the perf group)
+dpu_ok=0
+for d in /sys/kernel/debug/dri/*/debug; do
+    if [ -w "$d/cac_sharpness_r" ] && [ -w "$d/cac_sharpness_g" ]; then dpu_ok=1; break; fi
+done
+if [ "$dpu_ok" = 1 ]; then ok 'display driver files for the sharpen are writable'
+else warn 'the display driver files (cac_sharpness_r / _g) are not writable here: the sharpen above 100% will not work (the eye-tracking switches still do)'; fi
 
 # --- state / disk ------------------------------------------------------------
 free_kb=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')
-if [ -n "${free_kb:-}" ] && [ "$free_kb" -lt 524288 ]; then bad "less than 512 MB free in \$HOME"
+if [ -n "${free_kb:-}" ] && [ "$free_kb" -lt 262144 ]; then bad "less than 256 MB free in \$HOME"
 else ok 'disk space in $HOME'; fi
 
 if pgrep -x vrserver >/dev/null 2>&1; then
-    ok 'SteamVR is running now (it will not be touched; restart it yourself later)'
+    ok 'SteamVR is running now (it will not be restarted; the panel and the helper start now)'
 fi
 if [ -f "$HOME/.local/bin/betterframectl" ]; then
     say "  [info] already installed here: this run updates it ($("$HOME/.local/bin/betterframectl" status 2>/dev/null | head -1))"
@@ -109,48 +103,30 @@ fi
 say ''
 say 'Building and installing (about 1 minute)...'
 log=$(mktemp "${TMPDIR:-/tmp}/betterframe-xp-setup.XXXXXX")
-if [ "$want_panel" = 1 ]; then skip=0; else skip=1; fi
-if SKIP_PANEL=$skip sh "$src_dir/contrib/install.sh" >"$log" 2>&1; then
+if sh "$src_dir/contrib/install.sh" >"$log" 2>&1; then
     ok 'built and installed under ~/.local and ~/.config'
+    grep -e '^removed' -e '^(a running' "$log" | sed 's/^/  [info] /' || true
 else
     say ''
     say 'The build or install failed. Last lines of the log:'
     tail -n 25 "$log"
     say ''
     say "Full log: $log"
-    say 'Nothing was enabled, so SteamVR is not affected.'
     exit 1
 fi
-
-ctl="$HOME/.local/bin/betterframectl"
-if [ "$want_enable" = 1 ]; then
-    if "$ctl" enable >/dev/null; then ok 'layer enabled for the next SteamVR start'
-    else warn 'could not enable the layer. Run: betterframectl enable'; fi
-    if [ "$want_panel" = 1 ]; then
-        if [ "$(systemctl --user is-enabled betterframe-xp-panel.service 2>/dev/null)" = enabled ]; then
-            ok 'panel enabled: it shows in the SteamVR dashboard from the next start'
-        else
-            "$ctl" panel-on >/dev/null 2>&1 || true
-            if [ "$(systemctl --user is-enabled betterframe-xp-panel.service 2>/dev/null)" = enabled ]; then
-                ok 'panel enabled: it shows in the SteamVR dashboard from the next start'
-            else
-                warn 'panel is NOT enabled, so it will not show in the dashboard. Run: betterframectl panel-on'
-            fi
-        fi
-    fi
-fi
 rm -f "$log"
+
+if [ "$(systemctl --user is-enabled betterframe-xp-panel.service 2>/dev/null)" = enabled ]; then
+    ok 'panel enabled: it shows in the SteamVR dashboard'
+else
+    warn 'panel is NOT enabled, so it will not show in the dashboard. Run: betterframectl panel-on'
+fi
 
 # --- what happens next -------------------------------------------------------
 say ''
 say 'Done. Next:'
-if [ "$want_enable" = 1 ]; then
-    say '  1. When you are not playing, restart SteamVR (this script does not do it).'
-    say '  2. Check:   ~/.local/bin/betterframectl status    -> "loaded in vrcompositor"'
-    say '  3. In SteamVR (PC side), turn OFF the encode-time sharpening so it is not applied twice.'
-    [ "$want_panel" = 1 ] && say '  4. Tune on the dashboard panel "BetterFrame XP", or: betterframectl set sharpenAmount 1.0'
-else
-    say '  Enable later with: ~/.local/bin/betterframectl enable   (then restart SteamVR)'
-fi
+say '  1. Open the SteamVR dashboard and choose "BetterFrame XP" (if SteamVR was not running, it shows from the next start).'
+say '  2. Sharpen tab: Frame standard sharpen 100..200%.  SteamVR tab: the two eye-tracking corrections.'
+say '     Or from a shell:  ~/.local/bin/betterframectl sharpen set 150   /   betterframectl gaze reproj off'
 say '  Undo everything: ~/.local/bin/betterframectl uninstall'
 exit 0

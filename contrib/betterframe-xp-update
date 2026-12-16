@@ -6,7 +6,7 @@
 #   install  download, check the SHA-256, and run the release's contrib/install.sh (what `start` runs)
 # A release needs betterframe-xp-<version>.tar.gz and SHA256SUMS attached (scripts/package.sh makes both).
 # User space only: no sudo, writes only under ~/.cache/betterframe-xp and the installed files, and it never
-# restarts SteamVR (a new version takes effect at the next SteamVR start).
+# restarts SteamVR (install.sh restarts only the panel and the sharpen helper, so the new version runs at once).
 # Test overrides: BETTERFRAME_XP_REPO (owner/name), BETTERFRAME_XP_API_URL (any host; plain http allowed).
 set -eu
 

@@ -1,14 +1,13 @@
-// betterframe-xp-panel: SteamVR ダッシュボードのパネル。params.conf を編集し、レイヤーの負荷を表示する。
+// betterframe-xp-panel: SteamVR ダッシュボードのパネル。
+// Frame 標準シャープの強さ（params.conf の hwSharpenPercent。ヘルパー betterframe-xp-sharpen が反映する）と、
+// SteamVR の視線の補正 2 つ（SteamVR の設定）を切り替える。更新タブで GitHub の最新リリースに入れ替える。
 #include "draw.h"
-#include "gpu_usage.h"
-#include "layer_state.h"
 #include "params.h"
 #include "update_check.h"
 #include "vr_overlay.h"
 
 #include <signal.h>
 #include <sys/file.h>
-#include <sys/resource.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -18,7 +17,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <string>
 #include <thread>
@@ -27,7 +25,7 @@
 namespace {
 
 constexpr int kWidth = 1200;
-constexpr int kHeight = 888;
+constexpr int kHeight = 720;
 constexpr int kThumb = 256;
 constexpr const char* kFont = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
 constexpr const char* kBold = "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc";
@@ -44,48 +42,38 @@ volatile sig_atomic_t gStop = 0;
 void stopHandler(int) { gStop = 1; }
 
 /**
- * パネルのタブ（左から）。画質 = よく使う設定（段落ごとに主設定と副設定を分けている）、実験的 = 確認が十分でない機能、
- * SteamVR 設定 = Frame の SteamVR 自体の設定を書き換えるもの。SteamVR の設定を書くのは SteamVR 設定タブだけ。
+ * パネルのタブ（左から）。シャープ = Frame 標準シャープの強さ（100〜200%）、
+ * SteamVR 設定 = 視線の補正 2 つ（Frame の SteamVR の設定を書き換えるのはこのタブだけ）、
  * 更新 = GitHub の最新リリースを確認して、ここから入れ替える。
  */
-enum class Tab { Quality, Experimental, SteamVr, Update };
-constexpr const char* kTabNames[] = {"画質", "実験的", "SteamVR 設定", "更新"};
-constexpr const char* kTabNamesEn[] = {"Quality", "Experimental", "SteamVR settings", "Update"};
-constexpr int kTabCount = 4;
+enum class Tab { Sharpen, SteamVr, Update };
+constexpr const char* kTabNames[] = {"シャープ", "SteamVR 設定", "更新"};
+constexpr const char* kTabNamesEn[] = {"Sharpen", "SteamVR", "Update"};
+constexpr int kTabCount = 3;
 
-enum class HitKind { Enabled, ShowSplit, Tab, Slider, Preset, StreamOnly, CasCross, CasLuma, CornerSkip, GrainAnimate,
-                     GazeReproject, GazeEyeToHead, Language, UpdateCheck, UpdateInstall, UpdateAuto };
+enum class HitKind { Tab, Slider, GazeReproject, GazeEyeToHead, Language, UpdateCheck, UpdateInstall, UpdateAuto, HwReset };
 struct Hit {
     HitKind kind;
     int arg;
     double x, y, w, h;
 };
 
-/** 負荷表示に使う値（1 秒おきに更新）。 */
-struct Load {
-    LayerStats layer;
-    double gpuTotalPct = NAN;  ///< 全プロセスの GPU 使用率（fdinfo）
-    double gpuFreqMhz = -1, gpuMaxMhz = -1;
-    double panelCpuPct = NAN;  ///< このパネル自身の CPU 使用率（1 コア = 100%）
-};
-
 /** SteamVR の視線の補正（params.conf ではなく SteamVR の設定。IVRSettings で読み書きする）。 */
 struct Gaze {
     bool known = false;      ///< SteamVR から読めた
-    bool reproject = false;  ///< 奥行きの補正（steamvr.gazeDepReprojectEnable）
-    bool eyeToHead = false;  ///< 目の位置の補正（steamvr.gazeDepEyeToHeadEnable）
+    bool reproject = false;  ///< 奥行きの補正（steamvr.gazeDepReprojectEnable2）
+    bool eyeToHead = false;  ///< 目の位置の補正（steamvr.gazeDepEyeToHeadEnable2）
     bool failed = false;     ///< 直近の書き込みに失敗した
 };
 
 struct UiState {
     std::map<std::string, double> values;  ///< uiLanguage も含む（0 = 日本語、1 = English）
-    Tab tab = Tab::Quality;
+    Tab tab = Tab::Sharpen;
     int activeSlider = -1;
     bool dirty = false;  ///< 未保存の変更あり
-    Load load;
     Gaze gaze;
+    HwSharpenStatus hw;  ///< Frame 標準シャープを 100% 超に保つヘルパーの状態（シャープタブに出す）
     int gazeRequest = 0;  ///< 1 = 奥行きを反転、2 = 目の位置を反転（メインループが SteamVR に書く）
-    LayerState layer;     ///< 動いている SteamVR が、入れたレイヤーを読んでいるか（再起動の要否）
     UpdateInfo update;    ///< 更新タブの内容（メインループが Updater から写す）
     int updateRequest = 0;  ///< 1 = 今すぐ確認、2 = 新しい版を入れる（メインループが Updater に渡す）
 };
@@ -93,6 +81,11 @@ struct UiState {
 double value(const UiState& ui, const char* key, double def) {
     const auto it = ui.values.find(key);
     return it == ui.values.end() ? def : it->second;
+}
+
+/** Frame 標準シャープの、パネルで選んだ強さ（100〜200 の整数）。 */
+int hwWanted(const UiState& ui) {
+    return std::clamp(static_cast<int>(std::lround(value(ui, "hwSharpenPercent", 100))), 100, 200);
 }
 
 /** 表示言語。drawUi が uiLanguage から毎回決める。 */
@@ -118,14 +111,15 @@ void toggle(const Pen& pen, double x, double y, const char* label, bool on, std:
 
 void drawTabs(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
     double x = 40;
+    constexpr double pad = 40;
     for (int i = 0; i < kTabCount; ++i) {
         const bool on = static_cast<int>(ui.tab) == i;
         const char* name = tr(kTabNames[i], kTabNamesEn[i]);
-        const double w = pen.measure(name, 22) + 40;
+        const double w = pen.measure(name, 22) + pad;
         pen.roundedRect(x, kTabY, w, kTabH, 12);
         pen.color(on ? kAccent : kCard);
         cairo_fill(pen.cr);
-        pen.text(x + 20, kTabY + 28, name, 22, on ? kBg : kText);
+        pen.text(x + pad / 2, kTabY + 28, name, 22, on ? kBg : kText);
         hits.push_back({HitKind::Tab, i, x, kTabY, w, kTabH});
         // 新しい版があるのに、更新タブを開いていないとき: タブの角に点を出す
         if (i == static_cast<int>(Tab::Update) && !on && ui.update.available && ui.update.install != "running") {
@@ -135,17 +129,6 @@ void drawTabs(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
         }
         x += w + 8;
     }
-}
-
-/** SteamVR の再起動が要るときの帯（左上。再起動するまで、入れた内容・設定が反映されない）。 */
-void drawRestartBanner(const Pen& pen) {
-    pen.roundedRect(24, 4, kWidth - 24 - 255 - 12, 28, 10);
-    pen.color(kWarn);
-    cairo_fill(pen.cr);
-    const char* title = tr("SteamVR の再起動が必要", "SteamVR restart required");
-    pen.text(40, 25, title, 20, kBg, true);
-    pen.text(40 + pen.measure(title, 20, true) + 20, 25,
-             tr("再起動するまで、入れた内容は反映されない", "What you installed takes effect after SteamVR restarts"), 17, kBg);
 }
 
 /** 表示言語の切り替え（右上。日本語 / English）。押すと params.conf の uiLanguage が 0 か 1 になる。 */
@@ -183,10 +166,10 @@ void heading(const Pen& pen, double y, const char* text, const char* note = null
     cairo_fill(pen.cr);
 }
 
-/** 1 本のスライダー。y はつまみの中心、indent はラベルと説明の x（副設定は字下げする）。 */
+/** 1 本のスライダー。y はつまみの中心、indent はラベルと説明の x。 */
 void drawSliderAt(const Pen& pen, const UiState& ui, size_t i, double y, double indent, std::vector<Hit>& hits) {
     const ParamSpec& s = paramSpecs()[i];
-    const double v = value(ui, s.key, s.min);
+    const double v = value(ui, s.key, s.def > -1e29 ? s.def : s.min);
     const double t = std::clamp((v - s.min) / (s.max - s.min), 0.0, 1.0);
     pen.text(indent, y + 8, tr(s.label, s.labelEn), 22, kText);
     pen.text(indent, y + 36, tr(s.desc, s.descEn), 17, kSub);
@@ -200,95 +183,143 @@ void drawSliderAt(const Pen& pen, const UiState& ui, size_t i, double y, double 
     pen.color(kText);
     cairo_fill(pen.cr);
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.*f", s.decimals, v);
+    std::snprintf(buf, sizeof(buf), "%.*f%s", s.decimals, v, s.unit);
     pen.text(kSliderX + kSliderW + 90, y + 8, buf, 22, kText, true, true);
     hits.push_back({HitKind::Slider, static_cast<int>(i), kSliderX - 20, y - 24, kSliderW + 40, 48});
 }
 
-/** プリセットのボタンを x から横に並べる（ラベルは呼び出し側）。 */
-void drawPresets(const Pen& pen, bool beta, double x, double y, std::vector<Hit>& hits) {
-    const auto& list = presets();
-    for (size_t i = 0; i < list.size(); ++i) {
-        if (list[i].beta != beta) continue;
-        const char* name = tr(list[i].name, list[i].nameEn);
-        const double w = pen.measure(name, 22) + 40;
-        pen.roundedRect(x, y, w, 44, 10);
-        pen.color(kCard);
-        cairo_fill(pen.cr);
-        pen.text(x + 20, y + 30, name, 22, kText);
-        hits.push_back({HitKind::Preset, static_cast<int>(i), x, y, w, 44});
-        x += w + 14;
-    }
-}
-
-/** 設定を上げすぎたときの注意（画質タブ）。負荷カードの上に 1 行で置く。 */
-void drawCaution(const Pen& pen) {
-    pen.roundedRect(24, 662, kWidth - 48, 86, 10);
-    pen.color(kCard);
-    cairo_fill(pen.cr);
-    pen.text(44, 686, tr("注意: 設定を上げすぎると Frame の負荷が高まり、ガクッが出ることがある。温度が上がりファンが動くことも",
-                         "Caution: high settings add load on Frame and can cause stutter, heat, and fan noise."), 19, kWarn);
-    pen.text(44, 712, tr("負荷が高いほど、Frame のバッテリーの消費も早くなる",
-                         "The higher the load, the faster Frame's battery drains."), 19, kWarn);
-    pen.text(44, 738, tr("144 Hz 推奨。低リフレッシュレートでは映像が乱れる",
-                         "144 Hz recommended. Low refresh rates garble video"), 19, kWarn);
-}
-
-/** key の項目を、ラベルの x を指定してスライダーとして描く（画質タブの段落ごとに使う）。 */
+/** key の項目を、ラベルの x を指定してスライダーとして描く。 */
 void drawSliderByKey(const Pen& pen, const UiState& ui, const char* key, double y, double indent, std::vector<Hit>& hits) {
     const int i = specIndex(key);
     if (i >= 0) drawSliderAt(pen, ui, static_cast<size_t>(i), y, indent, hits);
 }
 
-/** 副設定の縦線（上の主設定の下に従属することを示す）。 */
-void subBar(const Pen& pen, double y0, double y1) {
-    cairo_rectangle(pen.cr, 52, y0, 3, y1 - y0);
-    pen.color(kTrack);
+/** 押せるボタン。primary は目立たせる色、enabled が false なら暗くして押せない（当たり判定を作らない）。幅を返す。 */
+double button(const Pen& pen, double x, double y, const char* label, bool primary, bool enabled, HitKind kind,
+              std::vector<Hit>& hits) {
+    const double w = pen.measure(label, 22) + 48;
+    pen.roundedRect(x, y, w, 44, 10);
+    pen.color(primary && enabled ? kAccent : kCard);
     cairo_fill(pen.cr);
+    pen.text(x + 24, y + 30, label, 22, primary && enabled ? kBg : (enabled ? kText : kTrack));
+    if (enabled) hits.push_back({kind, 0, x, y, w, 44});
+    return w;
 }
 
-void drawQuality(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
-    // 段落 1: シャープ。シャープ量が 0 のとき、縦線の下の副設定は効かない
-    heading(pen, 176, tr("シャープ", "Sharpen"),
-            tr("シャープ量を 0 にすると、縦線の下の副設定は効かない", "With Sharpen amount at 0, the sub-settings below the bar do nothing"));
-    drawSliderByKey(pen, ui, "sharpenAmount", 214, 40, hits);
-    subBar(pen, 258, 382);
-    drawSliderByKey(pen, ui, "sharpness", 268, 70, hits);
-    pen.text(70, 342, tr("シャープ方式", "Sharpen method"), 22, kSub);
-    // 方式のスイッチ（ON が軽い版。全部 OFF で元の CAS）
-    toggle(pen, kSliderX, 316, tr("十字だけ読む", "Cross only"), value(ui, "casCross", 1) >= 0.5, hits, HitKind::CasCross);
-    toggle(pen, kSliderX + 270, 316, tr("明るさだけ", "Luma only"), value(ui, "casLuma", 1) >= 0.5, hits, HitKind::CasLuma);
-    toggle(pen, kSliderX + 520, 316, tr("四隅を省く", "Skip corners"), value(ui, "cornerSkip", 1.15) > 0, hits, HitKind::CornerSkip);
-    pen.text(kSliderX, 376, tr("ON で軽く（十字だけ: 9 点→5 点 / 明るさだけ / 四隅を省く）。全部 OFF で元の CAS",
-                               "ON = lighter (Cross only: 9 → 5 taps / Luma only / Skip corners). All OFF = original CAS"), 17, kSub);
+/** Frame 標準シャープのヘルパーの状態を 1 行で出す（読み戻した値を、そのまま見せる）。y は文字の基準線。 */
+void drawHwStatus(const Pen& pen, const UiState& ui, double x, double y) {
+    const HwSharpenStatus& h = ui.hw;
+    const int want = hwWanted(ui);
+    char buf[256];
+    std::string text;
+    Color color = kSub;
+    if (!h.valid) {
+        text = tr("ヘルパーが動いていません（SteamVR の起動で動く）。いまは何も書いていない",
+                  "Helper not running (it starts with SteamVR). Nothing is written now");
+        color = kWarn;
+    } else {
+        switch (h.state) {
+            case 0:
+                if (want > 100) {
+                    text = tr("反映待ち…", "Waiting to apply...");
+                } else {
+                    text = tr("100%（Frame の最大）。何も書いていない。SteamVR 側のスライダーがそのまま効く",
+                              "100% (Frame's maximum). Nothing is written; SteamVR's own slider applies");
+                }
+                break;
+            case 1:
+                if (h.applied == want && h.r == want && h.g == want) {
+                    std::snprintf(buf, sizeof(buf), tr("反映済み: ドライバーの値を読み戻して %d%% を確認（r=%d g=%d）",
+                                                       "Applied: read back %d%% from the driver (r=%d g=%d)"), want, h.r, h.g);
+                    color = kAccent;
+                } else {
+                    std::snprintf(buf, sizeof(buf), tr("反映待ち…（いまの値 r=%d g=%d）", "Waiting to apply... (now r=%d g=%d)"), h.r, h.g);
+                }
+                text = buf;
+                break;
+            case 2:
+                std::snprintf(buf, sizeof(buf), tr("書けなかった: %d%% を書き込めない（権限か、ディスプレイドライバーの異常）。ログ: ~/.config/betterframe-xp/hw-sharpen/log.txt",
+                                                   "Could not write %d%% (permission or display driver problem). Log: ~/.config/betterframe-xp/hw-sharpen/log.txt"), want);
+                text = buf;
+                color = kWarn;
+                break;
+            case 3:
+                std::snprintf(buf, sizeof(buf), tr("読み戻しが違う: 書いたのは %d%%、ドライバーの値は r=%d g=%d。やり直している",
+                                                   "Read back differs: wrote %d%%, driver holds r=%d g=%d. Retrying"), want, h.r, h.g);
+                text = buf;
+                color = kWarn;
+                break;
+            case 4:
+                std::snprintf(buf, sizeof(buf), tr("SteamVR（ドライバー）が値を何度も書き換えるので、あと %d 秒は手を引く。いまの値 r=%d g=%d",
+                                                   "SteamVR (the driver) keeps rewriting the value, so backing off for %d s. Now r=%d g=%d"),
+                              h.pauseLeft, h.r, h.g);
+                text = buf;
+                color = kWarn;
+                break;
+            case 5:
+                text = tr("ディスプレイの新しい異常（dpu error）を見つけたので、100% に戻して止めた。値を変えると、もう一度試す",
+                          "Found a new display error (dpu error), so it went back to 100% and stopped. Change the value to try again");
+                color = kWarn;
+                break;
+            case 6:
+                text = tr("パネルが動いていない扱いで、100% に戻している", "Treated as panel not running, so held at 100%");
+                color = kWarn;
+                break;
+            case 7:
+                text = tr("ディスプレイドライバーのファイルが見つからない・読めない（Frame 以外か、権限）",
+                          "Display driver files not found or not readable (not a Frame, or permission)");
+                color = kWarn;
+                break;
+            default:
+                text = tr("状態が分からない", "Unknown state");
+                color = kWarn;
+                break;
+        }
+    }
+    pen.text(x, y, text, 19, color);
+    if (h.valid && h.reapplied > 0) {
+        std::snprintf(buf, sizeof(buf), tr("SteamVR に書き換えられて、読み戻して %d 回書き直した", "Rewritten by SteamVR and re-applied %d time(s) after reading back"),
+                      h.reapplied);
+        pen.text(x, y + 26, buf, 17, kSub);
+    }
+}
 
-    // 段落 2: 中心の重み（3 つの効果すべてに掛かる）
-    heading(pen, 418, tr("中心の重み", "Center weight"),
-            tr("シャープ・デバンド・グレインの効きを、画面の中央と周辺で変える",
-               "Changes how sharpen, deband and grain apply between the center and the edges"));
-    drawSliderByKey(pen, ui, "centerRadius", 458, 40, hits);
-    drawSliderByKey(pen, ui, "edgeAmount", 514, 40, hits);
-
-    // 段落 3: プリセット
-    heading(pen, 592, tr("プリセット", "Presets"), tr("左右比較は右上のスイッチで見比べられる", "Compare with the Split compare switch at the top right"));
-    drawPresets(pen, false, 40, 616, hits);
-    drawCaution(pen);
+/**
+ * 「シャープ」タブ。Frame 標準シャープを 100〜200% にするスライダー（hwSharpenPercent）。
+ * 値は params.conf に書く。実際にドライバーへ書いて読み戻すのは、別プロセスのヘルパー（betterframe-xp-sharpen）。
+ */
+void drawSharpen(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
+    heading(pen, 176, tr("Frame 標準シャープ（ディスプレイのハード）", "Frame's standard sharpen (display hardware)"),
+            tr("GPU を使わない。Frame の設定は 100% が上限で、それより上はここだけ", "Uses no GPU. Frame's own setting stops at 100%; above that is only here"));
+    pen.text(40, 212, tr("100% 超は試験的。まだ見た目の確認が済んでいない。乱れたら「100% に戻す」",
+                         "Above 100% is experimental and not yet checked by eye. If it looks wrong, press \"Back to 100%\""), 19, kWarn);
+    drawSliderByKey(pen, ui, "hwSharpenPercent", 276, 40, hits);
+    const int want = hwWanted(ui);
+    button(pen, kSliderX, 332, tr("100% に戻す", "Back to 100%"), false, want > 100, HitKind::HwReset, hits);
+    drawHwStatus(pen, ui, 40, 414);
+    pen.text(40, 470, tr("次のときは、自動で 100% に戻る: パネルを閉じた・止まった / 常駐のヘルパーが止まった / ディスプレイに新しい異常（dpu error）",
+                         "It goes back to 100% by itself when: the panel is closed or stops / the helper stops / a new display error (dpu error) appears"), 17, kSub);
+    pen.text(40, 494, tr("SteamVR の設定画面のスライダーを動かしたり SteamVR を起動したりすると、ドライバーが値を書き直す。ここで読み戻して、選んだ値に直す",
+                         "Moving SteamVR's own slider or starting SteamVR makes the driver rewrite the value. It is read back here and put back to your choice"),
+             17, kSub);
+    pen.text(40, 518, tr("100% より下にしたいときは、SteamVR の設定画面の「ディスプレイのシャープネス」を使う（このスライダーは 100% のまま）",
+                         "To go below 100%, use \"Display sharpness\" in SteamVR's settings (leave this slider at 100%)"), 17, kSub);
 }
 
 /** 1 項目分: スイッチと、切り替えたときどうなるかの Tips（3 行まで）。 */
 void gazeItem(const Pen& pen, double y, const char* label, bool on, HitKind kind, const char* const (&tips)[3],
               std::vector<Hit>& hits) {
     toggle(pen, 40, y, label, on, hits, kind);
-    for (int i = 0; i < 3; ++i) pen.text(40, y + 62 + i * 26, tips[i], 18, i == 0 ? kText : kSub);
+    for (int i = 0; i < 3; ++i) pen.text(40, y + 56 + i * 21, tips[i], 18, i == 0 ? kText : kSub);
 }
 
 void drawSteamVr(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
     // このタブのスイッチだけが、このツールの外（Frame の SteamVR の設定）を書き換える
-    heading(pen, 176, tr("Frame の SteamVR の設定", "Frame's SteamVR settings"),
+    heading(pen, 176, tr("視線の補正（Frame の SteamVR の設定）", "Eye-tracking corrections (Frame's SteamVR settings)"),
             tr("BetterFrame XP ではなく、SteamVR 本体の設定", "Not BetterFrame XP itself, but SteamVR's own settings"));
-    pen.text(40, 214, tr("このタブのスイッチは、Frame の SteamVR の設定を書き換える",
+    pen.text(40, 206, tr("このタブのスイッチは、Frame の SteamVR の設定を書き換える",
                          "The switches on this tab rewrite Frame's SteamVR settings"), 20, kWarn);
-    pen.text(40, 242, tr("最初の値は記録してあり、アンインストールで元に戻る。Valve が設定画面から外した項目",
+    pen.text(40, 230, tr("最初の値は記録してあり、アンインストールで元に戻る。Valve が設定画面から外した項目",
                          "The first values are saved, and uninstalling restores them. Items Valve removed from the settings screen."), 17, kSub);
 
     static const char* const kReprojJa[3] = {
@@ -307,12 +338,12 @@ void drawSteamVr(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
         "OFF reduces judder when you move your head",
         "Stable with OFF together with depth correction (effect alone not verified). OFF matches Valve's default.",
         "ON: shifts the eye position used for rendering to follow eye rotation"};
-    gazeItem(pen, kRowsTop + 80, tr("奥行きの補正（視線認識型の再投影）", "Depth correction (gaze-aware reprojection)"),
+    gazeItem(pen, kRowsTop + 50, tr("奥行きの補正（視線認識型の再投影）", "Depth correction (gaze-aware reprojection)"),
              ui.gaze.reproject, HitKind::GazeReproject, gEnglish ? kReprojEn : kReprojJa, hits);
-    gazeItem(pen, kRowsTop + 230, tr("目の位置の補正（瞳孔位置補正と思われる）", "Eye position correction (probably pupil position correction)"),
+    gazeItem(pen, kRowsTop + 156, tr("目の位置の補正（瞳孔位置補正と思われる）", "Eye position correction (probably pupil position correction)"),
              ui.gaze.eyeToHead, HitKind::GazeEyeToHead, gEnglish ? kEyeEn : kEyeJa, hits);
 
-    const double sy = kRowsTop + 374;
+    const double sy = kRowsTop + 278;
     if (!ui.gaze.known) {
         pen.text(40, sy, tr("SteamVR から読めません（SteamVR につながっていない）", "Can't read from SteamVR (not connected to SteamVR)"), 18, kWarn);
     } else if (ui.gaze.failed) {
@@ -321,74 +352,6 @@ void drawSteamVr(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
         pen.text(40, sy, tr("Frame の SteamVR の設定に保存される。効かなければ SteamVR を再起動する",
                             "Saved to Frame's SteamVR settings. If it has no effect, restart SteamVR."), 18, kSub);
     }
-
-    // 作者の PC 側の SteamVR 設定（この表示は読むだけ。パネルは PC 側の設定を変えない）
-    heading(pen, 606, tr("参考: 作者の PC 側の SteamVR 設定", "For reference: the author's PC-side SteamVR settings"),
-            tr("このパネルでは変えない。1 人の体感", "Not changed here. One person's view"));
-    constexpr double kReasonX = 440;
-    pen.text(40, 646, tr("高度なスーパーサンプリング: オフ", "Advanced supersampling: Off"), 20, kText);
-    pen.text(kReasonX, 646, tr("ぼやけた感じが消える。SteamVR のアップデートで治る可能性がある",
-                               "The blurry look goes away. A SteamVR update may fix it."), 17, kSub);
-    pen.text(40, 680, tr("解像度: 200〜300%（作者は 250%）", "Resolution: 200-300% (author: 250%)"), 20, kText);
-    pen.text(kReasonX, 680, tr("GPU に余裕があれば高いほうが、圧縮でぼやっとする感覚が減る",
-                               "If your GPU has headroom, higher means less of the compression blur."), 17, kSub);
-    pen.text(40, 714, tr("リフレッシュレート: 144 Hz", "Refresh rate: 144 Hz"), 20, kText);
-    pen.text(kReasonX, 714, tr("144 Hz と 120 Hz 以外はまだ安定しない",
-                               "Other than 144 and 120 Hz, still unstable"), 17, kWarn);
-}
-
-void drawExperimental(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
-    // 段落 1: デバンド。デバンド量が 0 のとき、縦線の下の副設定は効かない
-    // 不具合の注意（オレンジ）を先に、副設定の説明をその右に置く
-    const char* debandTitle = tr("デバンド", "Deband");
-    const char* debandBug = tr("デバンド量を調整すると映像が乱れる不具合がある", "Adjusting Deband amount has a bug that garbles the video.");
-    heading(pen, 176, debandTitle);
-    const double debandBugX = 40 + pen.measure(debandTitle, 22, true) + 24;
-    pen.text(debandBugX, 176, debandBug, 17, kWarn);
-    pen.text(debandBugX + pen.measure(debandBug, 17) + 24, 176,
-             tr("0 だと縦線の下の副設定は効かない", "At 0, the sub-settings below the bar do nothing"), 17, kSub);
-    drawSliderByKey(pen, ui, "debandAmount", 212, 40, hits);
-    subBar(pen, 256, 364);
-    drawSliderByKey(pen, ui, "debandRange", 268, 70, hits);
-    drawSliderByKey(pen, ui, "debandThreshold", 322, 70, hits);
-
-    // 段落 2: シャープの補助。画質タブのシャープ量の「掛かり方」を変えるだけで、単独では何もしない
-    heading(pen, 398, tr("シャープの補助", "Sharpen assist"),
-            tr("画質タブの「シャープ量」が 0 のときは効かない", "Does nothing when Sharpen amount on the Quality tab is 0"));
-    drawSliderByKey(pen, ui, "detailBoost", 434, 40, hits);
-
-    // 段落 3: グレイン。グレイン量が 0 のとき、縦線の下の副設定は効かない
-    heading(pen, 518, tr("グレイン", "Grain"),
-            tr("グレイン量を 0 にすると、縦線の下の副設定は効かない", "With Grain amount at 0, the sub-settings below the bar do nothing"));
-    drawSliderByKey(pen, ui, "grainAmount", 554, 40, hits);
-    subBar(pen, 598, 696);
-    drawSliderByKey(pen, ui, "grainSize", 610, 70, hits);
-    pen.text(70, 684, tr("粒の動き", "Grain motion"), 22, kSub);
-    const char* animLabel = tr("粒を動かす", "Animate grain");
-    toggle(pen, kSliderX, 658, animLabel, value(ui, "grainAnimate", 1) >= 0.5, hits, HitKind::GrainAnimate);
-    const double animLabelW = pen.measure(animLabel, 22);
-    pen.text(kSliderX + 78 + animLabelW + 24, 684,
-             tr("ON: 毎フレーム粒の並びを変える / OFF: 固定", "ON: grain pattern changes every frame / OFF: fixed"), 17, kSub);
-
-    // プリセットと注意（負荷カードの上）
-    pen.text(40, 736, tr("プリセット", "Presets"), 22, kSub);  // 基準線はボタン（y+30）と合わせる
-    drawPresets(pen, true, kSliderX, 706, hits);
-    const double noteX = gEnglish ? 740 : 640;  // 英語はプリセットのボタンが長いので右へ寄せる
-    pen.text(noteX, 724, tr("効果の確認が不十分。乱れたら該当の値を 0 に戻す", "Unverified: if it looks off, set it to 0"), 17, kWarn);
-    pen.text(noteX, 746, tr("3 つとも、画質タブの「中心の重み」で周辺ほど弱まる",
-                            "All fade toward the edges (Center weight)"), 17, kSub);
-}
-
-/** 押せるボタン。primary は目立たせる色、enabled が false なら暗くして押せない（当たり判定を作らない）。幅を返す。 */
-double button(const Pen& pen, double x, double y, const char* label, bool primary, bool enabled, HitKind kind,
-              std::vector<Hit>& hits) {
-    const double w = pen.measure(label, 22) + 48;
-    pen.roundedRect(x, y, w, 44, 10);
-    pen.color(primary && enabled ? kAccent : kCard);
-    cairo_fill(pen.cr);
-    pen.text(x + 24, y + 30, label, 22, primary && enabled ? kBg : (enabled ? kText : kTrack));
-    if (enabled) hits.push_back({kind, 0, x, y, w, 44});
-    return w;
 }
 
 /** 確認できなかった理由（betterframe-xp-update check の error）を文にする。 */
@@ -451,11 +414,12 @@ void drawUpdateStatus(const Pen& pen, const UiState& ui, std::vector<Hit>& hits)
         for (size_t i = 0; i < 5; ++i)
             if (u.step == steps[i][0]) text = tr(steps[i][1], stepsEn[i]);
         pen.text(40, 436, text + "…", 22, kAccent, true);
-        pen.text(40, 466, tr("この画面を閉じても続く", "It keeps going if you close this screen"), 19, kSub);
+        pen.text(40, 466, tr("この画面を閉じても続く。終わるとパネルが一度消えて、新しい版で出直す",
+                             "It keeps going if you close this screen. When done, the panel disappears once and comes back as the new version"), 19, kSub);
     } else if (u.install == "done") {
         pen.text(40, 436, tr("更新した: ", "Updated: ") + u.installVersion, 22, kAccent, true);
-        pen.text(40, 466, tr("SteamVR を再起動すると、新しい版になる（自動では再起動しない）",
-                             "Restart SteamVR to run the new version (it is not restarted for you)"), 19, kWarn);
+        pen.text(40, 466, tr("パネルが起動し直すと、新しい版になる（SteamVR を再起動してもよい）",
+                             "The new version runs once the panel starts again (restarting SteamVR also works)"), 19, kWarn);
     } else if (u.install == "failed") {
         pen.text(40, 436, installErrorText(u.installError), 22, kWarn, true);
         pen.text(40, 466, tr("詳しいログ: ~/.cache/betterframe-xp/update.log", "Details: ~/.cache/betterframe-xp/update.log"), 19, kSub);
@@ -469,49 +433,9 @@ void drawUpdate(const Pen& pen, const UiState& ui, std::vector<Hit>& hits) {
                          "The download is checked against SHA256SUMS before install. Only github.com is used"), 18, kSub);
     pen.text(40, 558, tr("入れ替えにはビルドが入るので数分かかる。ゲーム中は避けるのがよい",
                          "The update builds on the headset and takes a few minutes. Avoid it during a game"), 18, kSub);
-    pen.text(40, 586, tr("SteamVR は自動では再起動しない。入れ終わったら、自分のタイミングで再起動する",
-                         "SteamVR is never restarted for you. Restart it yourself when it suits you"), 18, kSub);
+    pen.text(40, 586, tr("SteamVR は再起動しない。入れ替えたあと、パネルとシャープのヘルパーだけを起動し直す",
+                         "SteamVR is never restarted. After the update, only the panel and the sharpen helper are restarted"), 18, kSub);
     toggle(pen, 40, 628, tr("1 時間おきに自動で確認する", "Check automatically every hour"), value(ui, "updateAutoCheck", 1) >= 0.5, hits, HitKind::UpdateAuto);
-}
-
-void drawLoad(const Pen& pen, const Load& load) {
-    const double y = kHeight - 132;
-    pen.roundedRect(24, y, kWidth - 48, 116, 14);
-    pen.color(kCard);
-    cairo_fill(pen.cr);
-    pen.text(44, y + 34, tr("負荷", "Load"), 22, kSub, true);
-    char buf[256];
-    const LayerStats& s = load.layer;
-    if (!s.valid) {
-        pen.text(120, y + 34, tr("レイヤーの計測値がありません（無効か、SteamVR の再起動待ち）",
-                                 "No layer measurements (disabled, or waiting for a SteamVR restart)"), 22, kWarn);
-    } else {
-        std::string gpu;
-        if (s.gpuSamples > 0 && s.gpuMsAvg >= 0) {
-            const double share = s.fps > 0 ? s.gpuMsAvg * s.fps / 10.0 : -1;  // ms * fps / 1000 * 100
-            std::snprintf(buf, sizeof(buf), tr("GPU %.2f ms/フレーム（最大 %.2f, GPU 時間の %.1f%%）",
-                                               "GPU %.2f ms/frame (max %.2f, %.1f%% of GPU time)"),
-                          s.gpuMsAvg, s.gpuMsMax, share);
-            gpu = buf;
-        } else {
-            gpu = tr("GPU 計測不可（タイムスタンプ非対応）", "GPU timing unavailable (no timestamp support)");
-        }
-        std::snprintf(buf, sizeof(buf), tr("   CPU %.0f µs/フレーム   %.0f fps", "   CPU %.0f µs/frame   %.0f fps"), s.cpuUsAvg, s.fps);
-        pen.text(120, y + 34, tr("このレイヤー: ", "This layer: ") + gpu + buf, 22, kText);
-    }
-    std::string line = tr("GPU 全体: ", "GPU total: ");
-    if (std::isnan(load.gpuTotalPct)) line += "--";
-    else { std::snprintf(buf, sizeof(buf), "%.0f%%", load.gpuTotalPct); line += buf; }
-    if (load.gpuFreqMhz > 0) {
-        std::snprintf(buf, sizeof(buf), tr("（%.0f / %.0f MHz）", "(%.0f / %.0f MHz)"), load.gpuFreqMhz, load.gpuMaxMhz);
-        line += buf;
-    }
-    line += tr("     このパネルの CPU: ", "     This panel's CPU: ");
-    if (std::isnan(load.panelCpuPct)) line += "--";
-    else { std::snprintf(buf, sizeof(buf), "%.1f%%", load.panelCpuPct); line += buf; }
-    pen.text(120, y + 76, line, 22, kText);
-    pen.text(120, y + 104, tr("GPU 時間の % = レイヤーの GPU ms × fps。全体 % は全アプリの合計。",
-                              "GPU time % = layer GPU ms × fps. Total % is the sum of all apps."), 17, kSub);
 }
 
 void drawUi(cairo_surface_t* surface, const FontSet& fonts, const UiState& ui, std::vector<Hit>& hits) {
@@ -522,38 +446,16 @@ void drawUi(cairo_surface_t* surface, const FontSet& fonts, const UiState& ui, s
     pen.color(kBg);
     cairo_paint(cr);
     pen.text(40, 62, "BetterFrame XP", 34, kText, true);
-    pen.text(40, 96, tr("Frame の中だけで画質を整える。変更はすぐ反映される", "Tunes image quality inside Frame. Changes apply instantly."), 20, kSub);
+    pen.text(40, 96, tr("Frame 標準シャープを 100% より強くする。視線の補正をオン/オフする。変更はすぐ反映される",
+                        "Push Frame's standard sharpen above 100%, and switch the eye-tracking corrections. Changes apply instantly."),
+             20, kSub);
     drawLanguage(pen, ui, hits);
-    // 入れた内容が、まだ動いている SteamVR に反映されていない（再起動待ち）: 左上に目立つ帯を出す
-    if (ui.layer.restartNeeded() || ui.update.install == "done") drawRestartBanner(pen);
-    // 右上のスイッチ（左から 有効・左右比較・PC の映像だけ）。次の位置は文字幅で決める（英語は長い）
-    const char* enabledLabel = tr("有効", "Enabled");
-    const char* splitLabel = tr("左右比較", "Split compare");
-    // 「PC の映像だけ」の右端を、右の注記の右端（kWidth - 40）にそろえ、残りの余白を 3 つの間で等分する
-    const char* streamLabel = tr("PC の映像だけ", "PC video only");
-    const double enabledW = 78 + pen.measure(enabledLabel, 22);
-    const double splitW = 78 + pen.measure(splitLabel, 22);
-    const double streamW = 78 + pen.measure(streamLabel, 22);
-    const double gap = ((kWidth - 40) - 420 - enabledW - splitW - streamW) / 2;
-    const double splitX = 420 + enabledW + gap;
-    const double streamX = splitX + splitW + gap;
-    toggle(pen, 420, 40, enabledLabel, value(ui, "enabled", 1) >= 0.5, hits, HitKind::Enabled);
-    toggle(pen, splitX, 40, splitLabel, value(ui, "showSplit", 0) >= 0.5, hits, HitKind::ShowSplit);
-    // PC の映像が描かれているフレームだけに掛ける。ホーム・ダッシュボードのフレームは素通しにする。
-    toggle(pen, streamX, 40, streamLabel, value(ui, "streamOnly", 1) >= 0.5, hits, HitKind::StreamOnly);
-    // 補足は右端でそろえる（英語は長く、左の決め打ちだと画面からはみ出す）
-    const double noteX = kWidth - 40;
-    pen.text(noteX, 92, tr("OFF: Frame 単体のときも掛かる", "OFF: also applies when Frame is used alone"), 17, kSub, false, true);
-    pen.text(noteX, 114, tr("ON 推奨。OFF だと、Frame 単体で", "ON recommended. With OFF, choosing a dashboard"), 17, kWarn, false, true);
-    pen.text(noteX, 136, tr("ダッシュボードを選ぶと映像が乱れる", "on Frame alone can garble the video"), 17, kWarn, false, true);
     drawTabs(pen, ui, hits);
     switch (ui.tab) {
-        case Tab::Quality: drawQuality(pen, ui, hits); break;
+        case Tab::Sharpen: drawSharpen(pen, ui, hits); break;
         case Tab::SteamVr: drawSteamVr(pen, ui, hits); break;
-        case Tab::Experimental: drawExperimental(pen, ui, hits); break;
         case Tab::Update: drawUpdate(pen, ui, hits); break;
     }
-    drawLoad(pen, ui.load);
     cairo_destroy(cr);
     cairo_surface_flush(surface);
 }
@@ -611,28 +513,18 @@ void flip(UiState& ui, const char* key, double def) {
 
 void activate(const Hit& hit, double x, UiState& ui) {
     switch (hit.kind) {
-        case HitKind::Enabled: flip(ui, "enabled", 1); break;
-        case HitKind::ShowSplit: flip(ui, "showSplit", 0); break;
-        case HitKind::GrainAnimate: flip(ui, "grainAnimate", 1); break;
-        case HitKind::StreamOnly: flip(ui, "streamOnly", 1); break;
-        case HitKind::CasCross: flip(ui, "casCross", 1); break;
-        case HitKind::CasLuma: flip(ui, "casLuma", 1); break;
         case HitKind::GazeReproject: if (ui.gaze.known) ui.gazeRequest = 1; break;
         case HitKind::GazeEyeToHead: if (ui.gaze.known) ui.gazeRequest = 2; break;
-        case HitKind::CornerSkip: ui.values["cornerSkip"] = value(ui, "cornerSkip", 1.15) > 0 ? 0 : 1.15; ui.dirty = true; break;
         case HitKind::Language: ui.values["uiLanguage"] = hit.arg; ui.dirty = true; break;
         case HitKind::UpdateCheck: ui.updateRequest = 1; break;
         case HitKind::UpdateInstall: ui.updateRequest = 2; break;
         case HitKind::UpdateAuto: flip(ui, "updateAutoCheck", 1); break;
+        case HitKind::HwReset: ui.values["hwSharpenPercent"] = 100; ui.dirty = true; break;
         case HitKind::Tab:
             ui.tab = static_cast<Tab>(hit.arg);
             ui.activeSlider = -1;
             break;
         case HitKind::Slider: ui.activeSlider = hit.arg; updateSlider(ui, hit.arg, x); break;
-        case HitKind::Preset:
-            for (const auto& [k, v] : presets()[hit.arg].values) ui.values[k] = v;
-            ui.dirty = true;
-            break;
     }
 }
 
@@ -654,7 +546,7 @@ bool handlePointer(const PointerInput& e, UiState& ui, const std::vector<Hit>& h
     return false;
 }
 
-/** ドラッグ中は 150 ms おき、離したらすぐ書く（レイヤーは 0.25 s おきに読む）。 */
+/** ドラッグ中は 150 ms おき、離したらすぐ書く（ヘルパーは 0.25 s おきに読む）。 */
 void saveIfDue(UiState& ui, const std::string& path, std::chrono::steady_clock::time_point& lastSave) {
     const auto now = std::chrono::steady_clock::now();
     if (ui.dirty && (ui.activeSlider < 0 || now - lastSave >= std::chrono::milliseconds(150))) {
@@ -663,42 +555,9 @@ void saveIfDue(UiState& ui, const std::string& path, std::chrono::steady_clock::
     }
 }
 
-// ---- 負荷の読み取り ----
-
-double readNumber(const char* path) {
-    std::ifstream in(path);
-    double v = -1;
-    return (in >> v) ? v : -1;
-}
-
-double processCpuSeconds() {
-    rusage ru{};
-    getrusage(RUSAGE_SELF, &ru);
-    return ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
-}
-
 double monoSeconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-
-/** 負荷表示の値を読む（1 秒おきに sample を呼ぶ）。 */
-struct LoadSampler {
-    GpuUsage gpu;
-    double lastCpu = processCpuSeconds(), lastCpuTime = monoSeconds();
-
-    void sample(Load& load, double t) {
-        load.layer = readLayerStats();
-        const double f = readNumber("/sys/class/devfreq/3d00000.gpu/cur_freq");
-        load.gpuTotalPct = gpu.update(t, f);
-        const double m = readNumber("/sys/class/devfreq/3d00000.gpu/max_freq");
-        load.gpuFreqMhz = f > 0 ? f / 1e6 : -1;
-        load.gpuMaxMhz = m > 0 ? m / 1e6 : -1;
-        const double cpu = processCpuSeconds();
-        load.panelCpuPct = (cpu - lastCpu) / (t - lastCpuTime) * 100.0;
-        lastCpu = cpu;
-        lastCpuTime = t;
-    }
-};
 
 /** 二重起動を防ぐ（$XDG_RUNTIME_DIR/betterframe-xp-panel.lock）。 */
 bool takeLock() {
@@ -708,12 +567,11 @@ bool takeLock() {
     return fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;  // fd はプロセス終了まで開いたまま
 }
 
-/** --render-png で描くタブ名から Tab を選ぶ（無ければ画質）。 */
+/** --render-png で描くタブ名から Tab を選ぶ（無ければシャープ）。 */
 Tab tabFromName(const std::string& name) {
     if (name == "steamvr") return Tab::SteamVr;
-    if (name == "experimental" || name == "beta") return Tab::Experimental;
     if (name == "update") return Tab::Update;
-    return Tab::Quality;
+    return Tab::Sharpen;
 }
 
 } // namespace
@@ -721,23 +579,34 @@ Tab tabFromName(const std::string& name) {
 int main(int argc, char** argv) {
     signal(SIGINT, stopHandler);
     signal(SIGTERM, stopHandler);
-    // Layout check without SteamVR: betterframe-xp-panel --render-png out.png [quality|experimental|steamvr|update] [ja|en]
+    // Layout check without SteamVR: betterframe-xp-panel --render-png out.png [sharpen|steamvr|update] [ja|en]
     if ((argc >= 3 && argc <= 5) && std::string(argv[1]) == "--render-png") {
         FontSet fonts;
         fonts.load(kFont, kBold);
         UiState ui;
-        ui.tab = tabFromName(argc >= 4 ? argv[3] : "basic");
+        ui.tab = tabFromName(argc >= 4 ? argv[3] : "sharpen");
         ui.gaze.known = true;  // SteamVR に繋がないので、見た目確認用の状態（奥行き OFF・目の位置 ON）
         ui.gaze.eyeToHead = true;
         readParams(paramsPath(), ui.values);
+        // 「シャープ」タブの見た目の確認用: BFXP_PREVIEW_HW_PERCENT（100〜200）
+        if (const char* hp = std::getenv("BFXP_PREVIEW_HW_PERCENT")) ui.values["hwSharpenPercent"] = std::atof(hp);
         if (argc == 5) ui.values["uiLanguage"] = std::string(argv[4]) == "en" ? 1 : 0;  // 言語は引数で上書き
-        ui.load.layer = readLayerStats();
         ui.update.current = installedVersion();
-        GpuUsage gpu;
-        const double freqHz = readNumber("/sys/class/devfreq/3d00000.gpu/cur_freq");
-        gpu.update(monoSeconds(), freqHz);
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        ui.load.gpuTotalPct = gpu.update(monoSeconds(), readNumber("/sys/class/devfreq/3d00000.gpu/cur_freq"));
+        // Frame 標準シャープのヘルパーの状態の見本（見た目の確認用）: BFXP_PREVIEW_HW = ok / waiting / failed / mismatch / fighting / dpu / nopanel / nodebugfs
+        // （無ければ「ヘルパーなし」）。値は BFXP_PREVIEW_HW_PERCENT（無ければ params.conf）
+        if (const char* hw = std::getenv("BFXP_PREVIEW_HW")) {
+            const std::string c = hw;
+            const int want = hwWanted(ui);
+            ui.hw.valid = true;
+            ui.hw.target = ui.hw.wanted = want;
+            ui.hw.applied = want;
+            ui.hw.r = ui.hw.g = want;
+            ui.hw.state = c == "ok" ? 1 : c == "failed" ? 2 : c == "mismatch" ? 3 : c == "fighting" ? 4 : c == "dpu" ? 5
+                          : c == "nopanel" ? 6 : c == "nodebugfs" ? 7 : 0;
+            if (c == "waiting") { ui.hw.state = 1; ui.hw.r = ui.hw.g = 100; ui.hw.applied = 100; }
+            if (c == "mismatch" || c == "fighting") { ui.hw.r = ui.hw.g = 40; ui.hw.pauseLeft = 22; ui.hw.reapplied = 3; }
+            if (c == "dpu" || c == "nopanel") { ui.hw.r = ui.hw.g = 100; ui.hw.applied = 100; }
+        }
         std::vector<Hit> hits;
         cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, kWidth, kHeight);
         drawUi(s, fonts, ui, hits);
@@ -789,24 +658,23 @@ int main(int argc, char** argv) {
     const std::string path = paramsPath();
     UiState ui;
     readParams(path, ui.values);
-    LoadSampler sampler;
+    writePanelAlive();  // 動いている印。Frame 標準シャープのヘルパーは、これが 10 秒より古いと 100% に戻す
     Updater updater(installedVersion());
-    double lastLoad = 0, lastLayer = -1e9;
     auto lastSave = std::chrono::steady_clock::now();
     std::vector<Hit> hits;
     bool redraw = true, wasVisible = false;
-    double lastGaze = -1e9;
+    double lastGaze = -1e9, lastAlive = monoSeconds(), lastHw = -1e9, lastSync = -1e9;
 
     while (!gStop && overlay.steamVrAlive()) {
         const VrEvents events = overlay.pollEvents();
         if (events.quit) break;
         if (events.closeRequested) {
-            // The dashboard icon's "close": turn the effects off (nobody can adjust them once the panel is gone),
-            // then exit cleanly (exit code 0, so the service is not restarted).
-            // Start it again from the dashboard's "+" button, or from the next SteamVR start; "Enabled" is then OFF.
-            std::fprintf(stderr, "closing because of the dashboard's close button; setting enabled = 0\n");
-            readParams(path, ui.values);  // pick up changes made from outside, so only "enabled" differs
-            ui.values["enabled"] = 0;
+            // The dashboard icon's "close": put Frame's standard sharpen back to 100% (nobody can adjust it once the
+            // panel is gone), then exit cleanly (exit code 0, so the service is not restarted).
+            // Start it again from the dashboard's "+" button, or from the next SteamVR start.
+            std::fprintf(stderr, "closing because of the dashboard's close button; setting hwSharpenPercent = 100\n");
+            readParams(path, ui.values);  // pick up changes made from outside, so only the sharpen differs
+            ui.values["hwSharpenPercent"] = 100;  // ヘルパーが 0.25 秒以内に 100 に戻す
             if (!writeParams(path, ui.values)) std::fprintf(stderr, "cannot write %s\n", path.c_str());
             break;
         }
@@ -819,7 +687,7 @@ int main(int argc, char** argv) {
             bool r = false, e = false;
             if (overlay.readGazeSettings(r, e)) {
                 std::string message;
-                const char* key = reproj ? "gazeDepReprojectEnable" : "gazeDepEyeToHeadEnable";
+                const char* key = reproj ? kGazeReprojectKey : kGazeEyeToHeadKey;
                 const bool before = reproj ? r : e;
                 // 最初に書き換える前の値を残す（アンインストールで戻すため）。残せなければ書き換えない
                 if (!rememberFirstValue(gazeRecordPath(), key, before ? 1 : 0)) {
@@ -838,6 +706,10 @@ int main(int argc, char** argv) {
 
         const bool visible = overlay.panelVisible();
         const double t = monoSeconds();
+        if (t - lastAlive >= 1.0) {  // 隠れているあいだも、動いている印を 1 秒おきに更新する
+            lastAlive = t;
+            writePanelAlive();
+        }
         // 更新: 確認とインストールは別スレッド。ここでは頼むのと、結果を受け取るのだけ
         if (ui.updateRequest == 1) updater.startCheck();
         if (ui.updateRequest == 2) updater.startInstall();
@@ -845,22 +717,32 @@ int main(int argc, char** argv) {
         updater.setAutoCheck(value(ui, "updateAutoCheck", 1) >= 0.5);
         if (updater.tick(t)) redraw = true;
         ui.update = updater.info();
-        // 再起動の要否は、見えているときだけ 2 秒おきに読む（/proc を数えるので、隠れている間は読まない）
-        if (visible && t - lastLayer >= 2.0) {
-            lastLayer = t;
-            const LayerState now = readLayerState();
-            if (now.restartNeeded() != ui.layer.restartNeeded()) redraw = true;
-            ui.layer = now;
-        }
-        // 負荷は見えているときだけ 1 秒おきに読む（fdinfo の読み取り自体が重いので）
-        if (visible && t - lastLoad >= 1.0) {
-            sampler.sample(ui.load, t);
-            lastLoad = t;
-            redraw = true;
-        }
         if (visible && !wasVisible) {
             readParams(path, ui.values);  // betterframectl などで変えられていても追従する
             redraw = true;
+        }
+        // 見えている間は、1 秒おきに、外で変えられた Frame 標準シャープの値に追いつく
+        // （betterframectl sharpen reset などを、表示に反映する。操作中・未保存のときは触らない）
+        if (visible && !ui.dirty && ui.activeSlider < 0 && t - lastSync >= 1.0) {
+            lastSync = t;
+            std::map<std::string, double> latest;
+            if (readParams(path, latest)) {
+                const auto it = latest.find("hwSharpenPercent");
+                if (it != latest.end() && value(ui, "hwSharpenPercent", -1) != it->second) {
+                    ui.values["hwSharpenPercent"] = it->second;
+                    redraw = true;
+                }
+            }
+        }
+        // Frame 標準シャープのヘルパーの状態: 見え始めたときと、見えている間は 1 秒おきに読む（tmpfs の小さなファイル）
+        if (visible && (!wasVisible || t - lastHw >= 1.0)) {
+            lastHw = t;
+            const HwSharpenStatus now = readHwSharpenStatus();
+            const HwSharpenStatus& old = ui.hw;
+            if (now.valid != old.valid || now.applied != old.applied || now.wanted != old.wanted || now.r != old.r || now.g != old.g ||
+                now.state != old.state || now.reapplied != old.reapplied || now.pauseLeft != old.pauseLeft)
+                redraw = true;
+            ui.hw = now;
         }
         // 視線の補正は、見え始めたときと 3 秒おきに読み直す（vrcmd など外で変えられても追いつく）
         if (visible && (!wasVisible || t - lastGaze >= 3.0)) {
@@ -880,6 +762,7 @@ int main(int argc, char** argv) {
         wasVisible = visible;
         std::this_thread::sleep_for(std::chrono::milliseconds(visible ? 33 : 250));
     }
+    removePanelAlive();  // 終わる印。ヘルパーが Frame 標準シャープを 100% に戻す
     overlay.shutdown();
     return 0;
 }
